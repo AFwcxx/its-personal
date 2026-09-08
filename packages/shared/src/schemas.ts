@@ -97,12 +97,15 @@ export const notePatchSchema = noteBaseSchema.partial().extend({
 });
 
 export const linkInputSchema = z.object({
+  note: z.string().nullable().optional(),
   id: z.string().min(1).optional(),
   operationId: z.string().min(1).optional(),
   taskId: z.string().min(1),
   url: z.string().url(),
   label: z.string().nullable().optional()
 });
+
+export const linkPatchSchema = z.object({ note: z.string().nullable() });
 
 export const trackerInputSchema = z.object({
   id: z.string().min(1).optional(),

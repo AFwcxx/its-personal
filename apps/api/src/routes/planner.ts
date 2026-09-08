@@ -2,6 +2,7 @@ import { linkInputSchema, nextDueDate, normalizeRecurrence, recurrenceEndsBefore
 import { Router, type Response } from "express";
 import { nanoid } from "nanoid";
 import { z } from "zod";
+import { linkPatchSchema } from "@its-personal/shared";
 import type { Db } from "../db/connection.js";
 import { getProcessedOperation, insertProcessedOperation, listAttachments, listLinks, listSubtasks, listTags, listTasks, listTrackerMarks, listTrackers, setTrackerMark, softDelete, softDeleteSubtasksForTask, upsertLink, upsertSubtask, upsertTag, upsertTask, upsertTracker } from "../db/repositories.js";
 import type { PlannerChanges } from "../plannerChanges.js";
@@ -318,11 +319,30 @@ export function plannerRouter(db: Db, timezone = "UTC", changes?: PlannerChanges
     const submittedId = typeof req.body?.id === "string" ? req.body.id : undefined;
     if (replayOperation(operationId, res)) return;
     const input = linkInputSchema.parse(req.body) as ReturnType<typeof linkInputSchema.parse> & { id?: string; operationId?: string };
-    const link: TaskLink = { id: submittedId ?? nanoid(), taskId: input.taskId, url: input.url, label: input.label ?? null, createdAt: new Date().toISOString(), deletedAt: null };
+    const link: TaskLink = { id: submittedId ?? nanoid(), taskId: input.taskId, url: input.url, label: input.label ?? null, note: input.note?.trim() || null, createdAt: new Date().toISOString(), deletedAt: null };
     const created = upsertLink(db, link);
     changes?.bump();
     rememberOperation(operationId, 201, created);
     res.status(201).json(created);
+  });
+
+  router.patch("/links/:id", (req, res) => {
+    const operationId = req.body?.operationId;
+    if (replayOperation(operationId, res)) return;
+    const parsed = linkPatchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Invalid link input", issues: parsed.error.issues });
+      return;
+    }
+    const link = listLinks(db).find((candidate) => candidate.id === req.params.id && candidate.deletedAt === null);
+    if (!link) {
+      res.status(404).json({ error: "Link not found" });
+      return;
+    }
+    const saved = upsertLink(db, { ...link, note: parsed.data.note?.trim() || null });
+    changes?.bump();
+    rememberOperation(operationId, 200, saved);
+    res.json(saved);
   });
 
   router.delete("/links/:id", (req, res) => {

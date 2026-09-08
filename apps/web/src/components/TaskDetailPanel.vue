@@ -11,6 +11,7 @@ import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { File, FileArchive, FileAudio, FileCode, FileImage, FileSpreadsheet, FileText, FileVideo, Globe, Trash2, X } from "lucide-vue-next";
 import { loadAttachmentUrl, openAttachment, uploadAttachment } from "../services/api.js";
 import { usePlannerStore } from "../stores/planner.js";
+import TextEditDialog from "./TextEditDialog.vue";
 
 const planner = usePlannerStore();
 const title = ref("");
@@ -19,6 +20,9 @@ const recurrenceDate = ref("");
 const notes = ref("");
 const selectedTagIds = ref<string[]>([]);
 const linkUrl = ref("");
+const editingLinkId = ref<string | null>(null);
+const editedLinkNote = ref("");
+const notePendingRemoval = ref(false);
 const customIntervalDays = ref(1);
 const recurrenceEnds = ref<RecurrenceEnd>({ type: "eternity" });
 const taskPendingRemoval = ref(false);
@@ -53,6 +57,27 @@ const taskAttachments = computed(() => planner.attachments
   .filter((attachment) => attachment.taskId === task.value?.id && !attachment.deletedAt)
   .map((attachment) => ({ ...attachment, icon: attachmentIcon(attachment.mimeType) })));
 const tagOptions = computed(() => planner.activeTags);
+const editingLink = computed(() => taskLinks.value.find((link) => link.id === editingLinkId.value) ?? null);
+
+function closeLinkNote() {
+  editingLinkId.value = null;
+  editedLinkNote.value = "";
+  notePendingRemoval.value = false;
+}
+
+watch(() => task.value?.id, closeLinkNote);
+watch(editingLink, (link) => { if (!link) closeLinkNote(); });
+
+function openLinkNote(link: TaskLink) {
+  editingLinkId.value = link.id;
+  editedLinkNote.value = link.note ?? "";
+}
+
+async function saveLinkNote(note = editedLinkNote.value.trim() || null) {
+  if (!editingLink.value) return;
+  await planner.updateLink(editingLink.value.id, { note });
+  closeLinkNote();
+}
 const canAddSubtask = computed(() => Boolean(task.value && task.value.completedAt === null && task.value.deletedAt === null));
 const tagsById = computed(() => new Map(planner.activeTags.map((tag) => [tag.id, tag])));
 
@@ -404,10 +429,10 @@ function openSubtaskDialog() {
       <ul>
         <li v-for="link in taskLinks" :key="link.id" class="detail-linked-item">
           <div class="detail-linked-content">
-            <span class="detail-item-visual" aria-hidden="true">
+            <button class="detail-item-visual link-note-button" type="button" :aria-label="`Note about this link: ${link.url}`" title="Note about this link" @click="openLinkNote(link)">
               <Globe :size="22" />
               <img v-if="link.preview" class="link-preview-image" :class="`link-preview-${link.preview.kind}`" :src="link.preview.src" alt="" loading="lazy" referrerpolicy="no-referrer" @error="hideBrokenThumbnail">
-            </span>
+            </button>
             <a :href="link.url" target="_blank" rel="noreferrer">{{ link.url }}</a>
           </div>
           <Button class="task-row-icon-button" title="Delete link" aria-label="Delete link" severity="danger" text @click="requestLinkRemoval(link)">
@@ -432,6 +457,13 @@ function openSubtaskDialog() {
       </ul>
       <Button class="detail-delete-button" label="Delete task" severity="danger" @click="taskPendingRemoval = true" />
     </div>
+    <TextEditDialog v-model="editedLinkNote" :visible="editingLink !== null" header="Note about this link" placeholder="Note" :can-update="editingLink !== null" :can-delete="Boolean(editingLink?.note)" @update:visible="!$event && closeLinkNote()" @update="saveLinkNote()" @delete="notePendingRemoval = true" />
+    <Dialog :visible="notePendingRemoval" modal header="Delete note" :style="{ width: 'min(420px, 92vw)' }" @update:visible="notePendingRemoval = $event">
+      <p>Delete this note?</p>
+      <div class="dialog-actions">
+        <Button label="Confirm" severity="danger" @click="saveLinkNote(null)" />
+      </div>
+    </Dialog>
     <Dialog :visible="tomorrowSavePending" modal header="Confirm due date" :style="{ width: 'min(420px, 92vw)' }" @update:visible="tomorrowSavePending = $event">
       <p>Set due date to tomorrow and save?</p>
       <div class="dialog-actions">

@@ -15,7 +15,7 @@ type NoteRow = {
   id: string; title: string; content: string; content_style: string; items_json: string; pinned: number; sort_order: number;
   created_at: string; updated_at: string; deleted_at: string | null;
 };
-type LinkRow = { id: string; task_id: string; url: string; label: string | null; created_at: string; deleted_at: string | null };
+type LinkRow = { id: string; task_id: string; url: string; label: string | null; note: string | null; created_at: string; deleted_at: string | null };
 type AttachmentRow = { id: string; task_id: string; original_name: string; stored_name: string; mime_type: string; size: number; checksum: string; created_at: string; deleted_at: string | null };
 type TrackerRow = { id: string; name: string; active_from_month: string; retired_from_month: string | null; created_at: string; updated_at: string };
 type TrackerMarkRow = { tracker_id: string; date: string; completed_at: string; updated_at: string };
@@ -187,7 +187,7 @@ function noteItems(value: string): NoteListItem[] {
 }
 
 export function rowToLink(row: LinkRow): TaskLink {
-  return { id: row.id, taskId: row.task_id, url: row.url, label: row.label, createdAt: row.created_at, deletedAt: row.deleted_at };
+  return { id: row.id, taskId: row.task_id, url: row.url, label: row.label, note: row.note, createdAt: row.created_at, deletedAt: row.deleted_at };
 }
 
 export function listLinks(db: Db): TaskLink[] {
@@ -196,9 +196,9 @@ export function listLinks(db: Db): TaskLink[] {
 
 export function upsertLink(db: Db, link: TaskLink): TaskLink {
   db.prepare(`
-    INSERT INTO links (id, task_id, url, label, created_at, deleted_at)
-    VALUES (@id, @taskId, @url, @label, @createdAt, @deletedAt)
-    ON CONFLICT(id) DO UPDATE SET task_id=@taskId, url=@url, label=@label, deleted_at=@deletedAt
+    INSERT INTO links (id, task_id, url, label, note, created_at, deleted_at)
+    VALUES (@id, @taskId, @url, @label, @note, @createdAt, @deletedAt)
+    ON CONFLICT(id) DO UPDATE SET task_id=@taskId, url=@url, label=@label, note=@note, deleted_at=@deletedAt
   `).run(link);
   return link;
 }

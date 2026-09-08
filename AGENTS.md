@@ -64,3 +64,4 @@ Default to surfacing uncertainty, not hiding it.
 ## Rule 13 — Use App Dialogs
 Do not use browser-native confirmation or prompt UI such as `window.confirm`, `window.alert`, or `window.prompt` for product interactions.
 Use the app's existing PrimeVue `Dialog` pattern with `.dialog-actions` so confirmations match the designed modal experience.
+Before creating or modifying a dialog, inspect and reuse the closest existing dialog. Match its styling, formatting, exact capitalization, control order, and organization. Share existing markup when the same dialog serves multiple features.

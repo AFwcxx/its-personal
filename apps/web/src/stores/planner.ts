@@ -257,11 +257,20 @@ export const usePlannerStore = defineStore("planner", {
       const now = new Date().toISOString();
       const id = generateLocalId("link");
       const operationId = generateLocalId("op");
-      const link: TaskLink = { id, taskId, url, label: null, createdAt: now, deletedAt: null };
+      const link: TaskLink = { id, taskId, url, label: null, note: null, createdAt: now, deletedAt: null };
       this.links.push(link);
       const saved = await this.writeOperation<TaskLink>({ operationId, entityType: "link", entityId: id, method: "POST", path: "/api/planner/links", body: { id, operationId, taskId, url }, state: "pending", retryable: true, createdAt: now, updatedAt: now });
       if (saved) this.links = this.links.map((candidate) => candidate.id === id ? saved : candidate);
       return saved ?? link;
+    },
+    async updateLink(id: string, patch: Pick<TaskLink, "note">) {
+      const existing = this.links.find((link) => link.id === id && !link.deletedAt);
+      if (!existing) return;
+      const now = new Date().toISOString();
+      const operationId = generateLocalId("op");
+      this.links = this.links.map((link) => link.id === id ? { ...link, ...patch } : link);
+      const saved = await this.writeOperation<TaskLink>({ operationId, entityType: "link", entityId: id, method: "PATCH", path: `/api/planner/links/${id}`, body: { ...patch, operationId }, base: { note: existing.note ?? null }, state: "pending", retryable: true, createdAt: now, updatedAt: now });
+      if (saved) this.links = this.links.map((link) => link.id === id ? saved : link);
     },
     async deleteLink(id: string) {
       const operationId = generateLocalId("op");
@@ -354,6 +363,7 @@ export const usePlannerStore = defineStore("planner", {
       if (operation.entityType === "tag" && operation.method === "PATCH") return await plannerApi.updateTag(operation.entityId, body as Partial<Tag>) as T;
       if (operation.entityType === "tag" && operation.method === "DELETE") return await plannerApi.deleteTag(operation.entityId) as T;
       if (operation.entityType === "link" && operation.method === "POST") return await plannerApi.createLink(body as Pick<TaskLink, "taskId" | "url"> & Partial<TaskLink>) as T;
+      if (operation.entityType === "link" && operation.method === "PATCH") return await plannerApi.updateLink(operation.entityId, body as Pick<TaskLink, "note">) as T;
       if (operation.entityType === "link" && operation.method === "DELETE") return await plannerApi.deleteLink(operation.entityId) as T;
       if (operation.entityType === "tracker" && operation.method === "POST") return await plannerApi.createTracker(body as Pick<Tracker, "name" | "activeFromMonth">) as T;
       if (operation.entityType === "tracker" && operation.method === "PATCH") return await plannerApi.updateTracker(operation.entityId, body as Partial<Pick<Tracker, "name" | "retiredFromMonth">>) as T;
@@ -466,7 +476,7 @@ export const usePlannerStore = defineStore("planner", {
     },
     applyPendingLinkOperation(operation: PendingOperation) {
       const existing = this.links.find((link) => link.id === operation.entityId);
-      if (operation.method === "POST") {
+      if (operation.method === "POST" || (operation.method === "PATCH" && existing)) {
         const link = linkFromPendingOperation(operation, existing);
         this.links = existing ? this.links.map((candidate) => candidate.id === link.id ? link : candidate) : [...this.links, link];
         return;
@@ -674,6 +684,7 @@ function linkFromPendingOperation(operation: PendingOperation, existing?: TaskLi
     taskId: stringValue(body.taskId, existing?.taskId ?? ""),
     url: stringValue(body.url, existing?.url ?? ""),
     label: nullableStringValue(body.label, existing?.label ?? null),
+    note: nullableStringValue(body.note, existing?.note ?? null),
     createdAt: existing?.createdAt ?? operation.createdAt,
     deletedAt: nullableStringValue(body.deletedAt, existing?.deletedAt ?? null)
   };

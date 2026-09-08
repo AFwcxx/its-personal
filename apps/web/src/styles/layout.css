@@ -1870,8 +1870,21 @@
   width: 100%;
 }
 
-.subtask-edit-actions {
+.text-edit-actions {
   justify-content: space-between;
+}
+
+.link-note-button {
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  padding: 0;
+  min-height: 44px;
+}
+
+.link-note-button:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
 }
 
 .dialog-form {

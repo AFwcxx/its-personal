@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Attachment, Task, TaskLink } from "@its-personal/shared";
 import SubtaskCreateDialog from "../components/SubtaskCreateDialog.vue";
 import TaskDetailPanel from "../components/TaskDetailPanel.vue";
+import TextEditDialog from "../components/TextEditDialog.vue";
 import { deleteAttachment, loadAttachmentUrl, plannerApi, uploadAttachment } from "../services/api.js";
 import { usePlannerStore } from "../stores/planner.js";
 
@@ -50,6 +51,42 @@ vi.mock("../services/api.js", () => ({
 }));
 
 describe("TaskDetailPanel recurrence", () => {
+  it("edits and clears a link note without deleting its destination, and discards dismissed drafts", async () => {
+    setActivePinia(createPinia());
+    const planner = usePlannerStore();
+    planner.tasks = [baseTask];
+    planner.selectedTaskId = baseTask.id;
+    planner.links = [{ id: "link", taskId: baseTask.id, url: "https://example.com", label: null, note: null, createdAt: baseTask.createdAt, deletedAt: null }];
+    planner.updateLink = vi.fn(async (id, patch) => { Object.assign(planner.links.find((link) => link.id === id)!, patch); });
+    const wrapper = mount(TaskDetailPanel, { global: { stubs: {
+      Button: { props: ["label", "disabled"], template: "<button :disabled='disabled'><slot />{{ label }}</button>" },
+      Dialog: { props: ["visible", "header"], template: "<section v-if='visible' :aria-label='header'><slot /></section>" },
+      Textarea: { props: ["modelValue"], emits: ["update:modelValue"], template: "<textarea :value='modelValue' @input='$emit(\"update:modelValue\", $event.target.value)' />" },
+      FileUpload: true, InputText: true, MultiSelect: true, Select: true
+    } } });
+    await wrapper.get(".link-note-button").trigger("click");
+    const editor = wrapper.getComponent(TextEditDialog);
+    expect(editor.props("header")).toBe("Note about this link");
+    await editor.get("textarea").setValue("Remember this");
+    await editor.findAll("button")[1]!.trigger("click");
+    await flushPromises();
+    await wrapper.get(".link-note-button").trigger("click");
+    expect(editor.get("textarea").element.value).toBe("Remember this");
+    await editor.get("textarea").setValue("Unsaved");
+    editor.vm.$emit("update:visible", false);
+    await wrapper.vm.$nextTick();
+    await wrapper.get(".link-note-button").trigger("click");
+    expect(editor.get("textarea").element.value).toBe("Remember this");
+    await editor.get('[aria-label="Delete"]').trigger("click");
+    await wrapper.get('section[aria-label="Delete note"] button').trigger("click");
+    await flushPromises();
+    expect(planner.links[0]).toMatchObject({ note: null, url: "https://example.com", deletedAt: null });
+    await wrapper.get(".link-note-button").trigger("click");
+    planner.selectedTaskId = null;
+    await wrapper.vm.$nextTick();
+    expect(wrapper.find("textarea").exists()).toBe(false);
+    wrapper.unmount();
+  });
   beforeEach(() => {
     setActivePinia(createPinia());
     vi.clearAllMocks();
@@ -377,6 +414,7 @@ describe("TaskDetailPanel recurrence", () => {
       taskId: baseTask.id,
       url: "https://example.com/invoice",
       label: null,
+      note: null,
       createdAt: "2026-05-21T00:00:00.000Z",
       deletedAt: null
     }];

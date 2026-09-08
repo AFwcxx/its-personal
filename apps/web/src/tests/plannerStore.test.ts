@@ -2,7 +2,7 @@ import { createPinia, setActivePinia } from "pinia";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Subtask, Task } from "@its-personal/shared";
 import { cachedSnapshot, loadPlannerChangeVersion, loadSnapshot, plannerApi } from "../services/api.js";
-import { clearPendingOperations, pendingOperations, savePendingOperation } from "../services/offline.js";
+import { clearPendingOperations, pendingOperations, savePendingOperation, saveCompactedPendingOperation } from "../services/offline.js";
 import { usePlannerStore } from "../stores/planner.js";
 import { useSessionStore } from "../stores/session.js";
 
@@ -257,6 +257,25 @@ describe("planner store task update ordering", () => {
 });
 
 describe("planner store pending projection replay", () => {
+  it("keeps offline link notes through create compaction, refresh, and clearing", async () => {
+    const planner = usePlannerStore();
+    const now = "2026-09-08T00:00:00.000Z";
+    const create = { operationId: "link-create", entityType: "link" as const, entityId: "link", method: "POST" as const, path: "/api/planner/links", body: { taskId: "task", url: "https://example.com" }, state: "pending" as const, createdAt: now, updatedAt: now };
+    await saveCompactedPendingOperation(create);
+    await saveCompactedPendingOperation({ ...create, operationId: "link-edit", method: "PATCH", path: "/api/planner/links/link", body: { note: "Offline note" } });
+    const queued = await pendingOperations();
+    expect(queued).toHaveLength(1);
+    expect(queued[0]?.body.note).toBe("Offline note");
+    vi.mocked(loadSnapshot).mockRejectedValue(new TypeError("offline"));
+    vi.mocked(cachedSnapshot).mockReturnValue({ tasks: [], subtasks: [], tags: [], links: [], attachments: [], today: "2026-09-08" });
+    await planner.refresh();
+    expect(planner.links[0]?.note).toBe("Offline note");
+    await clearPendingOperations();
+    vi.mocked(cachedSnapshot).mockReturnValue({ tasks: [], subtasks: [], tags: [], links: [...planner.links], attachments: [], today: "2026-09-08" });
+    await savePendingOperation({ ...create, operationId: "link-clear", method: "PATCH", path: "/api/planner/links/link", body: { note: null } });
+    await planner.refresh();
+    expect(planner.links[0]).toMatchObject({ note: null, deletedAt: null, url: "https://example.com" });
+  });
   beforeEach(async () => {
     setActivePinia(createPinia());
     vi.clearAllMocks();

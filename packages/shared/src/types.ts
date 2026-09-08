@@ -83,6 +83,7 @@ export interface NotesSnapshot {
 }
 
 export interface TaskLink {
+  note: string | null;
   id: string;
   taskId: string;
   url: string;

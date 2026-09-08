@@ -145,6 +145,8 @@ export function migrate(db: Db): void {
       value_json TEXT NOT NULL
     );
   `);
+  const linkColumns = db.prepare("PRAGMA table_info(links)").all() as { name: string }[];
+  if (!linkColumns.some((column) => column.name === "note")) db.exec("ALTER TABLE links ADD COLUMN note TEXT");
   const taskColumns = db.prepare("PRAGMA table_info(tasks)").all() as { name: string }[];
   if (!taskColumns.some((column) => column.name === "subtasks_collapsed")) {
     db.prepare("ALTER TABLE tasks ADD COLUMN subtasks_collapsed INTEGER NOT NULL DEFAULT 0").run();

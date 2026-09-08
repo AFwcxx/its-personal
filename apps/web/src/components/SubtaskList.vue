@@ -2,7 +2,7 @@
 import type { Subtask } from "@its-personal/shared";
 import Button from "primevue/button";
 import Dialog from "primevue/dialog";
-import Textarea from "primevue/textarea";
+import TextEditDialog from "./TextEditDialog.vue";
 import Sortable from "sortablejs";
 import { GripVertical, Square, SquareCheck, Trash2 } from "lucide-vue-next";
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
@@ -152,17 +152,7 @@ function requestRemoveEditedSubtask() {
       </div>
     </div>
   </div>
-  <Dialog :visible="editingSubtask !== null" modal header="Edit subtask" :style="{ width: 'min(420px, 92vw)' }" @update:visible="editingSubtaskId = $event ? editingSubtaskId : null">
-    <div class="dialog-form">
-      <Textarea v-model="editedTitle" placeholder="Subtask" rows="2" auto-resize />
-    </div>
-    <div class="dialog-actions subtask-edit-actions">
-      <Button class="task-row-icon-button" title="Delete" aria-label="Delete" severity="danger" text @click="requestRemoveEditedSubtask">
-        <Trash2 :size="16" />
-      </Button>
-      <Button label="Update" :disabled="!canUpdateSubtask" @click="updateEditedSubtask" />
-    </div>
-  </Dialog>
+  <TextEditDialog v-model="editedTitle" :visible="editingSubtask !== null" header="Edit subtask" placeholder="Subtask" :can-update="canUpdateSubtask" @update:visible="editingSubtaskId = $event ? editingSubtaskId : null" @update="updateEditedSubtask" @delete="requestRemoveEditedSubtask" />
   <Dialog :visible="pendingRemoval !== null" modal header="Delete subtask" :style="{ width: 'min(420px, 92vw)' }" @update:visible="pendingRemovalId = $event ? pendingRemovalId : null">
     <p v-if="pendingRemoval">Delete "{{ pendingRemoval.title }}"?</p>
     <div class="dialog-actions">
