@@ -429,7 +429,7 @@ function openSubtaskDialog() {
       <ul>
         <li v-for="link in taskLinks" :key="link.id" class="detail-linked-item">
           <div class="detail-linked-content">
-            <button class="detail-item-visual link-note-button" type="button" :aria-label="`Note about this link: ${link.url}`" title="Note about this link" @click="openLinkNote(link)">
+            <button class="detail-item-visual link-note-button" type="button" :aria-label="`Note about this link: ${link.url}`" :title="link.note || 'Note about this link'" @click="openLinkNote(link)">
               <Globe :size="22" />
               <img v-if="link.preview" class="link-preview-image" :class="`link-preview-${link.preview.kind}`" :src="link.preview.src" alt="" loading="lazy" referrerpolicy="no-referrer" @error="hideBrokenThumbnail">
             </button>
