@@ -93,7 +93,7 @@ test("planner mobile layout fits the viewport", async ({ page }) => {
     await page.getByPlaceholder("Password").fill("secret");
     await page.getByRole("button", { name: "Unlock" }).click();
   }
-  await expect(page.getByRole("heading", { name: "Notes" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Planner" })).toBeVisible();
 
   const mobileNavButton = page.getByRole("button", { name: "Open navigation" });
   await expect(mobileNavButton).toBeVisible();
@@ -106,7 +106,7 @@ test("planner mobile layout fits the viewport", async ({ page }) => {
     const navWidth = nav.getBoundingClientRect().width;
     return [...nav.querySelectorAll("button")].every((button) => Math.abs(button.getBoundingClientRect().width - navWidth) < 1);
   })).toBe(true);
-  await expect(navigationDialog.getByRole("button", { name: "Notes" })).toHaveClass(/active/);
+  await expect(navigationDialog.getByRole("button", { name: "Planner" })).toHaveClass(/active/);
   await navigationDialog.getByRole("button", { name: "Planner" }).click();
   await expect(navigationDialog).toBeHidden();
   await expect(page.getByRole("heading", { name: "Planner" })).toBeVisible();
@@ -334,7 +334,7 @@ test("completed subtask moves to the bottom visually and returns when reopened",
     await page.getByPlaceholder("Password").fill("secret");
     await page.getByRole("button", { name: "Unlock" }).click();
   }
-  await expect(page.getByRole("heading", { name: "Notes" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Planner" })).toBeVisible();
   await page.getByRole("button", { name: "Planner" }).click();
   await expect(page.getByRole("heading", { name: "Planner" })).toBeVisible();
 

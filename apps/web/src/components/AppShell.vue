@@ -45,12 +45,13 @@ onMounted(() => {
   }, 60_000);
 });
 watch(() => session.isUnlocked, (isUnlocked) => {
-  if (!isUnlocked) void router.push("/unlock");
+  if (!isUnlocked && router.currentRoute.value.path !== "/unlock") {
+    void router.push({ path: "/unlock", query: { redirect: router.currentRoute.value.fullPath } });
+  }
 });
 
 async function lock() {
   await session.lock();
-  await router.push("/unlock");
 }
 
 async function updateCachesAndServiceWorker() {

@@ -1,5 +1,6 @@
 import { createRouter, createWebHistory } from "vue-router";
 import { useSessionStore } from "./stores/session.js";
+import { useSettingsStore } from "./stores/settings.js";
 import AllTasksView from "./views/AllTasksView.vue";
 import ArchiveView from "./views/ArchiveView.vue";
 import ManageTagsView from "./views/ManageTagsView.vue";
@@ -14,7 +15,15 @@ export const router = createRouter({
   history: createWebHistory(),
   routes: [
     { path: "/unlock", component: UnlockView },
-    { path: "/", redirect: "/notes" },
+    {
+      path: "/",
+      component: PlannerView,
+      beforeEnter: async () => {
+        const settings = useSettingsStore();
+        await settings.load();
+        return settings.orderedNavigationItems[0]?.to ?? "/planner";
+      }
+    },
     { path: "/notes", component: NotesView },
     { path: "/planner", component: PlannerView },
     { path: "/all", component: AllTasksView },
@@ -36,7 +45,9 @@ export const router = createRouter({
 
 router.beforeEach((to) => {
   const session = useSessionStore();
-  if (to.path !== "/unlock" && !session.isUnlocked) return "/unlock";
-  if (to.path === "/unlock" && session.isUnlocked) return "/planner";
+  if (to.path !== "/unlock" && !session.isUnlocked) {
+    return { path: "/unlock", query: { redirect: to.fullPath } };
+  }
+  if (to.path === "/unlock" && session.isUnlocked) return "/";
   return true;
 });

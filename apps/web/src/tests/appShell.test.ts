@@ -1,10 +1,17 @@
 import { mount } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { nextTick } from "vue";
 import type { Task } from "@its-personal/shared";
 import AppShell from "../components/AppShell.vue";
 import { usePlannerStore } from "../stores/planner.js";
+import { useSessionStore } from "../stores/session.js";
 import { useSettingsStore } from "../stores/settings.js";
+
+const { currentRoute, push } = vi.hoisted(() => ({
+  currentRoute: { value: { path: "/notes", fullPath: "/notes?tag=work" } },
+  push: vi.fn()
+}));
 
 vi.mock("virtual:pwa-register", () => ({
   registerSW: vi.fn(() => vi.fn())
@@ -15,7 +22,7 @@ vi.mock("vue-router", () => ({
     props: ["to", "custom"],
     template: "<slot :navigate='() => {}' :is-active='false' />"
   },
-  useRouter: () => ({ push: vi.fn() })
+  useRouter: () => ({ currentRoute, push })
 }));
 
 vi.mock("../services/api.js", () => ({
@@ -48,6 +55,7 @@ describe("AppShell task detail backdrop", () => {
     vi.useFakeTimers();
     setActivePinia(createPinia());
     vi.clearAllMocks();
+    currentRoute.value = { path: "/notes", fullPath: "/notes?tag=work" };
   });
 
   afterEach(() => {
@@ -127,5 +135,30 @@ describe("AppShell task detail backdrop", () => {
 
     await wrapper.find(".mobile-nav-button").trigger("click");
     expect(labels(".mobile-nav")).toEqual(["Settings", "Planner", "Notes", "Schedule", "Tracker", "All Tasks", "Archive"]);
+  });
+
+  it("preserves the interrupted route when the session becomes locked", async () => {
+    const planner = usePlannerStore();
+    planner.refreshPendingStatus = vi.fn();
+    planner.refreshIfChanged = vi.fn();
+    const session = useSessionStore();
+    session.token = "token";
+    session.lastActivityAt = Date.now();
+
+    mount(AppShell, {
+      global: {
+        stubs: {
+          Button: true,
+          Dialog: true,
+          SubtaskCreateDialog: true,
+          TaskDetailPanel: true
+        }
+      }
+    });
+
+    session.lockLocal();
+    await nextTick();
+
+    expect(push).toHaveBeenCalledWith({ path: "/unlock", query: { redirect: "/notes?tag=work" } });
   });
 });

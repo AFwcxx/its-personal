@@ -17,7 +17,8 @@ const note = (patch: Partial<Note>): Note => ({
   deletedAt: patch.deletedAt ?? null
 });
 
-test("note order persists after visual drag and refresh", async ({ page }) => {
+test("note order persists after visual drag and refresh", async ({ page, isMobile }) => {
+  test.skip(isMobile, "Desktop drag behavior is covered by the Chromium project.");
   const serverNotes = [
     note({ id: "first", title: "First", pinned: true, order: 1000 }),
     note({ id: "second", title: "Second", pinned: true, order: 2000 }),
@@ -163,7 +164,10 @@ test("long structured notes scroll with edge fades in portrait view", async ({ p
   }))).toEqual({ bottom: "1", top: "0" });
   const savedScrollTop = await region.evaluate((element) => element.scrollTop);
 
-  await page.getByRole("button", { name: "Planner", exact: true }).click();
-  await page.getByRole("button", { name: "Notes", exact: true }).click();
+  const openNavigation = page.getByRole("button", { name: "Open navigation" });
+  await openNavigation.click();
+  await page.getByRole("dialog", { name: "Navigation" }).getByRole("button", { name: "Planner", exact: true }).click();
+  await openNavigation.click();
+  await page.getByRole("dialog", { name: "Navigation" }).getByRole("button", { name: "Notes", exact: true }).click();
   await expect.poll(() => page.locator(".note-scroll-region").evaluate((element) => element.scrollTop)).toBe(savedScrollTop);
 });

@@ -6,10 +6,15 @@ import { authMode } from "../config.js";
 import { useSessionStore } from "../stores/session.js";
 import UnlockView from "../views/UnlockView.vue";
 
-const { push } = vi.hoisted(() => ({ push: vi.fn() }));
+const { push, resolve, query } = vi.hoisted(() => ({
+  push: vi.fn(),
+  resolve: vi.fn((path: string) => ({ matched: path === "/unknown" ? [] : [{}] })),
+  query: {} as { redirect?: string | string[] }
+}));
 
 vi.mock("vue-router", () => ({
-  useRouter: () => ({ push })
+  useRoute: () => ({ query }),
+  useRouter: () => ({ push, resolve })
 }));
 
 function mountUnlockView() {
@@ -40,6 +45,8 @@ describe("UnlockView", () => {
     sessionStorage.clear();
     authMode.value = "password";
     push.mockClear();
+    resolve.mockClear();
+    delete query.redirect;
   });
 
   it("keeps the password input when password auth is configured", () => {
@@ -64,6 +71,39 @@ describe("UnlockView", () => {
     await flushPromises();
 
     expect(session.unlock).toHaveBeenCalledWith("1234");
-    expect(push).toHaveBeenCalledWith("/notes");
+    expect(push).toHaveBeenCalledWith("/");
+  });
+
+  it("returns to the interrupted internal route after unlocking", async () => {
+    query.redirect = "/schedule";
+    const session = useSessionStore();
+    session.unlock = vi.fn(async () => true);
+    const wrapper = mountUnlockView();
+
+    await wrapper.find("input[placeholder='Password']").setValue("secret");
+    await wrapper.find("form").trigger("submit");
+    await flushPromises();
+
+    expect(push).toHaveBeenCalledWith("/schedule");
+  });
+
+  it.each([
+    ["missing", undefined],
+    ["external", "//example.com"],
+    ["unlock", "/unlock"],
+    ["repeated", ["/planner", "/notes"]],
+    ["unmatched", "/unknown"]
+  ])("falls back to the dynamic root for a %s redirect", async (_case, redirect) => {
+    if (redirect === undefined) delete query.redirect;
+    else query.redirect = redirect;
+    const session = useSessionStore();
+    session.unlock = vi.fn(async () => true);
+    const wrapper = mountUnlockView();
+
+    await wrapper.find("input[placeholder='Password']").setValue("secret");
+    await wrapper.find("form").trigger("submit");
+    await flushPromises();
+
+    expect(push).toHaveBeenCalledWith("/");
   });
 });

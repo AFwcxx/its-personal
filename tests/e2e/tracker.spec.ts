@@ -35,7 +35,6 @@ test("tracker table scrolls without moving its row labels", async ({ page }) => 
   if (await page.getByPlaceholder("Password").isVisible()) {
     await page.getByPlaceholder("Password").fill("secret");
     await page.getByRole("button", { name: "Unlock" }).click();
-    await page.getByRole("button", { name: "Tracker", exact: true }).click();
   }
   await expect(page.getByRole("heading", { name: "Tracker" })).toBeVisible();
 
