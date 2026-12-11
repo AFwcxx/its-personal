@@ -1,4 +1,4 @@
-import { mount } from "@vue/test-utils";
+import { enableAutoUnmount, mount } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { nextTick } from "vue";
@@ -50,11 +50,14 @@ const task = (patch: Partial<Task> = {}): Task => ({
   deletedAt: patch.deletedAt ?? null
 });
 
-describe("AppShell task detail backdrop", () => {
+enableAutoUnmount(afterEach);
+
+describe("AppShell", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     setActivePinia(createPinia());
     vi.clearAllMocks();
+    useSessionStore().startActivityTracking = vi.fn();
     currentRoute.value = { path: "/notes", fullPath: "/notes?tag=work" };
   });
 
@@ -89,25 +92,51 @@ describe("AppShell task detail backdrop", () => {
     expect(planner.selectedTaskId).toBeNull();
   });
 
-  it("refreshes the planner date from the clock while the app stays open", async () => {
+  it("only polls and handles reconnects while the shell is mounted, including after navigation", async () => {
     const planner = usePlannerStore();
-    planner.refreshPendingStatus = vi.fn();
-    planner.refreshIfChanged = vi.fn();
+    planner.pendingCount = 1;
+    planner.refreshPendingStatus = vi.fn(async () => {});
+    planner.refreshIfChanged = vi.fn(async () => {});
+    planner.refresh = vi.fn(async () => {});
     planner.refreshCurrentDate = vi.fn();
+    const session = useSessionStore();
+    session.token = "token";
+    session.lastActivityAt = Date.now();
+    useSettingsStore().loadState = "loaded";
 
-    mount(AppShell, {
+    const options = {
       global: {
-        stubs: {
-          Button: { props: ["label", "icon"], template: "<button type='button' @click='$emit(\"click\")'>{{ label }}<slot /></button>" },
-          Dialog: { props: ["visible"], template: "<section v-if='visible'><slot /></section>" },
-          SubtaskCreateDialog: true,
-          TaskDetailPanel: true
-        }
+        stubs: { Button: true, Dialog: true, SubtaskCreateDialog: true, TaskDetailPanel: true }
       }
-    });
+    };
+    const firstShell = mount(AppShell, options);
+    expect(planner.refreshPendingStatus).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(planner.refreshIfChanged).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(planner.refreshIfChanged).toHaveBeenCalledTimes(1);
 
+    firstShell.unmount();
     await vi.advanceTimersByTimeAsync(60_000);
+    window.dispatchEvent(new Event("online"));
+    expect(planner.refreshIfChanged).toHaveBeenCalledTimes(1);
+    expect(planner.refresh).not.toHaveBeenCalled();
+    expect(planner.refreshCurrentDate).not.toHaveBeenCalled();
 
+    const secondShell = mount(AppShell, options);
+    expect(planner.refreshPendingStatus).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(planner.refreshIfChanged).toHaveBeenCalledTimes(13);
+    expect(planner.refresh).toHaveBeenCalledTimes(1);
+    expect(planner.refreshCurrentDate).toHaveBeenCalledTimes(1);
+    window.dispatchEvent(new Event("online"));
+    expect(planner.refresh).toHaveBeenCalledTimes(2);
+
+    secondShell.unmount();
+    await vi.advanceTimersByTimeAsync(60_000);
+    window.dispatchEvent(new Event("online"));
+    expect(planner.refreshIfChanged).toHaveBeenCalledTimes(13);
+    expect(planner.refresh).toHaveBeenCalledTimes(2);
     expect(planner.refreshCurrentDate).toHaveBeenCalledTimes(1);
   });
 
