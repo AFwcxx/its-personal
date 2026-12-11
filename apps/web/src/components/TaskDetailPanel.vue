@@ -28,9 +28,9 @@ const recurrenceEnds = ref<RecurrenceEnd>({ type: "eternity" });
 const taskPendingRemoval = ref(false);
 const tomorrowSavePending = ref(false);
 const uploadingAttachment = ref(false);
-const attachmentPreviewUrls = ref<Record<string, string>>({});
+const attachmentPreviewUrls = ref(new Map<string, string>());
+const pendingAttachmentPreviews = new Map<string, symbol>();
 const pendingItemRemoval = ref<{ type: "link"; item: TaskLink } | { type: "attachment"; item: Attachment } | null>(null);
-let attachmentPreviewLoad = 0;
 let notesSaveTimer: ReturnType<typeof setTimeout> | undefined;
 let notesDraft: { taskId: string; text: string } | undefined;
 let syncedTaskId: string | null = null;
@@ -83,23 +83,41 @@ async function saveLinkNote(note = editedLinkNote.value.trim() || null) {
 const canAddSubtask = computed(() => Boolean(task.value && task.value.completedAt === null && task.value.deletedAt === null));
 const tagsById = computed(() => new Map(planner.activeTags.map((tag) => [tag.id, tag])));
 
-watch(() => taskAttachments.value.filter((attachment) => attachment.mimeType.startsWith("image/")).map((attachment) => attachment.id), async (ids) => {
-  const load = ++attachmentPreviewLoad;
-  clearAttachmentPreviews();
-  const urls: Record<string, string> = {};
-  await Promise.all(ids.map(async (id) => {
-    try {
-      urls[id] = await loadAttachmentUrl(id);
-    } catch {
-      // The MIME icon remains visible when a thumbnail cannot be loaded.
-    }
-  }));
-  if (load !== attachmentPreviewLoad) {
-    Object.values(urls).forEach((url) => URL.revokeObjectURL(url));
-    return;
+const imageAttachmentIds = computed(() => new Set(taskAttachments.value
+  .filter((attachment) => attachment.mimeType.startsWith("image/"))
+  .map((attachment) => attachment.id)));
+
+watch([taskId, imageAttachmentIds], ([id, ids], [previousId]) => {
+  if (id !== previousId) clearAttachmentPreviews();
+  for (const [attachmentId, url] of attachmentPreviewUrls.value) {
+    if (ids.has(attachmentId)) continue;
+    URL.revokeObjectURL(url);
+    attachmentPreviewUrls.value.delete(attachmentId);
   }
-  attachmentPreviewUrls.value = urls;
+  for (const attachmentId of pendingAttachmentPreviews.keys()) {
+    if (!ids.has(attachmentId)) pendingAttachmentPreviews.delete(attachmentId);
+  }
+  for (const attachmentId of ids) {
+    if (!attachmentPreviewUrls.value.has(attachmentId) && !pendingAttachmentPreviews.has(attachmentId)) {
+      void loadAttachmentPreview(attachmentId);
+    }
+  }
 }, { immediate: true });
+
+async function loadAttachmentPreview(id: string) {
+  const request = Symbol();
+  pendingAttachmentPreviews.set(id, request);
+  try {
+    const url = await loadAttachmentUrl(id);
+    // An attachment may have been removed and re-added while this request was pending.
+    if (pendingAttachmentPreviews.get(id) === request) attachmentPreviewUrls.value.set(id, url);
+    else URL.revokeObjectURL(url);
+  } catch {
+    // Keep the MIME icon and let a later refresh retry the preview.
+  } finally {
+    if (pendingAttachmentPreviews.get(id) === request) pendingAttachmentPreviews.delete(id);
+  }
+}
 
 watch(task, (value) => {
   const changedTask = value?.id !== syncedTaskId;
@@ -158,14 +176,14 @@ onMounted(() => window.addEventListener("offline", flushNotesDraft));
 
 onBeforeUnmount(() => {
   window.removeEventListener("offline", flushNotesDraft);
-  attachmentPreviewLoad += 1;
   clearAttachmentPreviews();
   flushNotesDraft();
 });
 
 function clearAttachmentPreviews() {
-  Object.values(attachmentPreviewUrls.value).forEach((url) => URL.revokeObjectURL(url));
-  attachmentPreviewUrls.value = {};
+  pendingAttachmentPreviews.clear();
+  for (const url of attachmentPreviewUrls.value.values()) URL.revokeObjectURL(url);
+  attachmentPreviewUrls.value.clear();
 }
 
 async function save() {
@@ -459,7 +477,7 @@ function openSubtaskDialog() {
           <div class="detail-linked-content">
             <span class="detail-item-visual attachment-type-icon" aria-hidden="true">
               <component :is="attachment.icon" :size="26" />
-              <img v-if="attachmentPreviewUrls[attachment.id]" class="attachment-preview-image" :src="attachmentPreviewUrls[attachment.id]" alt="" @error="hideBrokenThumbnail">
+              <img v-if="attachmentPreviewUrls.has(attachment.id)" class="attachment-preview-image" :src="attachmentPreviewUrls.get(attachment.id)" alt="" @error="hideBrokenThumbnail">
             </span>
             <a class="attachment-link" href="#" @click.prevent="openTaskAttachment(attachment.id)">{{ attachment.originalName }}</a>
           </div>

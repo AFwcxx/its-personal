@@ -1,6 +1,7 @@
-import { flushPromises, mount } from "@vue/test-utils";
+import { flushPromises, mount, type VueWrapper } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { nextTick } from "vue";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Attachment, Task, TaskLink } from "@its-personal/shared";
 import SubtaskCreateDialog from "../components/SubtaskCreateDialog.vue";
 import TaskDetailPanel from "../components/TaskDetailPanel.vue";
@@ -527,6 +528,169 @@ describe("TaskDetailPanel recurrence", () => {
     wrapper.unmount();
     expect(revokeObjectURL).toHaveBeenCalledWith("blob:image");
     vi.unstubAllGlobals();
+  });
+
+  describe("attachment preview lifetime", () => {
+    const load = vi.mocked(loadAttachmentUrl);
+    const revoke = vi.fn();
+    let wrapper: VueWrapper | undefined;
+
+    function image(id: string, taskId = baseTask.id): Attachment {
+      return { id, taskId, originalName: `${id}.png`, storedName: id, mimeType: "image/png", size: 1, checksum: id, createdAt: baseTask.createdAt, deletedAt: null };
+    }
+
+    function openPanel(attachments: Attachment[], tasks = [baseTask]) {
+      const planner = usePlannerStore();
+      planner.tasks = tasks;
+      planner.attachments = attachments;
+      planner.selectedTaskId = baseTask.id;
+      const panel = mount(TaskDetailPanel, { shallow: true });
+      wrapper = panel;
+      return { planner, sources: () => panel.findAll(".attachment-preview-image").map((img) => img.attributes("src")) };
+    }
+
+    function deferPreview() {
+      let resolve!: (url: string) => void;
+      let reject!: (error: Error) => void;
+      load.mockReturnValueOnce(new Promise((done, fail) => {
+        resolve = done;
+        reject = fail;
+      }));
+      return { resolve, reject };
+    }
+
+    beforeEach(() => {
+      const NativeURL = URL;
+      vi.stubGlobal("URL", class extends NativeURL { static revokeObjectURL = revoke; });
+      let serial = 0;
+      load.mockImplementation(async (id) => `blob:${id}-${++serial}`);
+    });
+
+    afterEach(() => {
+      wrapper?.unmount();
+      wrapper = undefined;
+      load.mockReset().mockImplementation(async (id) => `blob:${id}`);
+      vi.unstubAllGlobals();
+    });
+
+    it("keeps settled previews when a note edit is followed by an equivalent snapshot", async () => {
+      const { planner, sources } = openPanel([image("a"), image("b")]);
+      await flushPromises();
+      const initial = sources();
+      expect(initial).toEqual(["blob:a-1", "blob:b-2"]);
+
+      planner.tasks[0] = { ...baseTask, notes: "Updated note" };
+      await nextTick();
+      expect(load.mock.calls).toEqual([["a"], ["b"]]);
+      planner.apply({
+        tasks: planner.tasks.map((task) => ({ ...task })),
+        attachments: planner.attachments.map((attachment) => ({ ...attachment })),
+        subtasks: [], tags: [], links: []
+      });
+      await flushPromises();
+
+      expect(load.mock.calls).toEqual([["a"], ["b"]]);
+      expect(revoke).not.toHaveBeenCalled();
+      expect(sources()).toEqual(initial);
+    });
+
+    it("preserves ready and pending previews when attachments are reordered", async () => {
+      load.mockResolvedValueOnce("blob:a");
+      const pending = deferPreview();
+      const { planner, sources } = openPanel([image("a"), image("b")]);
+      await flushPromises();
+      expect(sources()).toEqual(["blob:a"]);
+
+      planner.attachments = [image("b"), image("a")];
+      await nextTick();
+      expect(load.mock.calls).toEqual([["a"], ["b"]]);
+      expect(revoke).not.toHaveBeenCalled();
+      expect(sources()).toEqual(["blob:a"]);
+
+      pending.resolve("blob:b");
+      await flushPromises();
+      expect(sources()).toEqual(["blob:b", "blob:a"]);
+    });
+
+    it("loads only an added image and revokes only a removed image", async () => {
+      const { planner, sources } = openPanel([image("a"), image("b")]);
+      await flushPromises();
+      const pending = deferPreview();
+      planner.attachments.push(image("c"), { ...image("pdf"), mimeType: "application/pdf" });
+      await nextTick();
+      expect(load.mock.calls).toEqual([["a"], ["b"], ["c"]]);
+      expect(revoke).not.toHaveBeenCalled();
+      expect(sources()).toEqual(["blob:a-1", "blob:b-2"]);
+
+      pending.resolve("blob:c");
+      await flushPromises();
+      expect(sources()).toEqual(["blob:a-1", "blob:b-2", "blob:c"]);
+      planner.attachments[1]!.deletedAt = baseTask.createdAt;
+      await nextTick();
+      expect(load.mock.calls).toEqual([["a"], ["b"], ["c"]]);
+      expect(revoke.mock.calls).toEqual([["blob:b-2"]]);
+      expect(sources()).toEqual(["blob:a-1", "blob:c"]);
+    });
+
+    it.each(["switch", "close", "unmount"])("cleans up ready and late URLs on %s", async (action) => {
+      load.mockResolvedValueOnce("blob:a");
+      const pending = deferPreview();
+      const nextTask = { ...baseTask, id: "task-2" };
+      const { planner, sources } = openPanel([image("a"), image("b"), image("c", nextTask.id)], [baseTask, nextTask]);
+      await flushPromises();
+      expect(sources()).toEqual(["blob:a"]);
+
+      if (action === "unmount") {
+        wrapper!.unmount();
+        wrapper = undefined;
+      } else {
+        planner.selectedTaskId = action === "switch" ? nextTask.id : null;
+      }
+      await flushPromises();
+      expect(revoke.mock.calls).toEqual([["blob:a"]]);
+
+      pending.resolve("blob:b");
+      await flushPromises();
+      expect(revoke.mock.calls).toEqual([["blob:a"], ["blob:b"]]);
+      if (action !== "unmount") expect(sources()).toEqual(action === "switch" ? ["blob:c-1"] : []);
+    });
+
+    it.each(["old", "new"])("keeps only the new preview after re-adding an image when the %s load finishes first", async (first) => {
+      const oldRequest = deferPreview();
+      const newRequest = deferPreview();
+      const { planner, sources } = openPanel([image("a")]);
+      planner.attachments = [];
+      await nextTick();
+      planner.attachments = [image("a")];
+      await nextTick();
+      expect(load.mock.calls).toEqual([["a"], ["a"]]);
+
+      if (first === "old") oldRequest.resolve("blob:stale-a");
+      else newRequest.resolve("blob:new-a");
+      await flushPromises();
+      expect(sources()).toEqual(first === "old" ? [] : ["blob:new-a"]);
+
+      if (first === "old") newRequest.resolve("blob:new-a");
+      else oldRequest.resolve("blob:stale-a");
+      await flushPromises();
+      expect(sources()).toEqual(["blob:new-a"]);
+      expect(revoke.mock.calls).toEqual([["blob:stale-a"]]);
+    });
+
+    it("retains the file-type icon after a failure and retries only that image on refresh", async () => {
+      const pending = deferPreview();
+      const { planner, sources } = openPanel([image("a"), image("b")]);
+      pending.reject(new Error("Preview unavailable"));
+      await flushPromises();
+      expect(sources()).toEqual(["blob:b-1"]);
+      expect(wrapper!.findAll(".attachment-type-icon").map((item) => item.find(".attachment-preview-image").exists())).toEqual([false, true]);
+
+      planner.attachments = [image("a"), image("b")];
+      await flushPromises();
+      expect(load.mock.calls).toEqual([["a"], ["b"], ["a"]]);
+      expect(revoke).not.toHaveBeenCalled();
+      expect(sources()).toEqual(["blob:a-2", "blob:b-1"]);
+    });
   });
 
   it("shows a loader and prevents another attachment upload while one is pending", async () => {
