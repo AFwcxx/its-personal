@@ -501,6 +501,54 @@ describe("planner store offline write responsiveness", () => {
     expect(operations[0]).toMatchObject({ state: "pending", retryable: true });
   });
 
+  it("queues the newest note behind an uncertain send and replays that original ID first", async () => {
+    const original = task({ notes: "A" });
+    const planner = usePlannerStore();
+    planner.tasks = [original];
+    const requests: { operationId: string; notes: string }[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_path, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      requests.push(body);
+      if (requests.length === 1) return await new Promise<Response>(() => undefined);
+      return new Response(JSON.stringify({ ...original, notes: body.notes }));
+    }));
+
+    const first = planner.updateTask(original.id, { notes: "AB" });
+    await vi.advanceTimersByTimeAsync(1500);
+    await first;
+    await planner.updateTask(original.id, { notes: "ABC" }, true);
+    await planner.updateTask(original.id, { notes: "A" }, true);
+    await vi.advanceTimersByTimeAsync(499);
+    expect(requests.map(({ notes }) => notes)).toEqual(["AB"]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(requests.map(({ notes }) => notes)).toEqual(["AB", "AB", "A"]);
+    expect(requests[1]?.operationId).toBe(requests[0]?.operationId);
+    expect(requests[2]?.operationId).not.toBe(requests[0]?.operationId);
+    expect(await pendingOperations()).toEqual([]);
+    expect(planner.tasks[0]?.notes).toBe("A");
+  });
+
+  it("does not apply a snapshot fetched before the final note was acknowledged", async () => {
+    const planner = usePlannerStore();
+    const original = task({ notes: "Old note" });
+    const staleSnapshot = { tasks: [original], subtasks: [], tags: [], links: [], attachments: [] };
+    planner.tasks = [original];
+    let resolveSnapshot!: (snapshot: typeof staleSnapshot) => void;
+    vi.mocked(loadSnapshot).mockImplementationOnce(() => new Promise((resolve) => { resolveSnapshot = resolve; }));
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ ...original, notes: "New note" }))));
+
+    const refresh = planner.refresh();
+    await vi.advanceTimersByTimeAsync(0);
+    const mayCache = vi.mocked(loadSnapshot).mock.calls[0]?.[0];
+    expect(mayCache?.()).toBe(true);
+    await planner.updateTask(original.id, { notes: "New note" });
+    expect(await pendingOperations()).toEqual([]);
+    expect(mayCache?.()).toBe(false);
+    resolveSnapshot(staleSnapshot);
+    await refresh;
+    expect(planner.tasks[0]?.notes).toBe("New note");
+  });
+
   it("does not flash pending state for a successful online subtask toggle", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(subtask({ id: "subtask", completedAt: "2026-05-25T00:00:00.000Z" })), {
       status: 200,

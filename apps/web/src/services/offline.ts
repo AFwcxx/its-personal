@@ -11,6 +11,8 @@ export interface PendingOperation {
   path: string;
   body: Record<string, unknown>;
   base?: Record<string, unknown>;
+  // Missing on older rows, which may already have been sent.
+  sent?: boolean;
   state: PendingState;
   retryable?: boolean;
   createdAt: string;
@@ -80,24 +82,80 @@ export async function savePendingOperation(operation: PendingOperation): Promise
 }
 
 function plainOperation(operation: PendingOperation): PendingOperation {
-  const storable: PendingOperation = {
-    ...operation,
-    body: JSON.parse(JSON.stringify(operation.body)) as Record<string, unknown>
-  };
-  if (operation.base) storable.base = JSON.parse(JSON.stringify(operation.base)) as Record<string, unknown>;
-  return storable;
+  function plainFields({ notes, ...rest }: Record<string, unknown>): Record<string, unknown> {
+    if (typeof notes === "string") return { ...JSON.parse(JSON.stringify(rest)), notes };
+    return JSON.parse(JSON.stringify(notes === undefined ? rest : { ...rest, notes }));
+  }
+  return { ...operation, body: plainFields(operation.body), ...(operation.base && { base: plainFields(operation.base) }) };
+}
+
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a === "string" || typeof b === "string") return false;
+  return JSON.stringify(a) === JSON.stringify(b);
 }
 
 function sameBody(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
-  const clean = (body: Record<string, unknown>) => Object.fromEntries(
-    Object.entries(body).filter(([key]) => key !== "operationId")
-  );
-  return JSON.stringify(clean(a)) === JSON.stringify(clean(b));
+  const keys = Object.keys(bodyWithoutOperationId(a));
+  return keys.length === Object.keys(bodyWithoutOperationId(b)).length &&
+    keys.every((key) => Object.hasOwn(b, key) && sameValue(a[key], b[key]));
+}
+
+async function entityOperations(operation: Pick<PendingOperation, "entityId" | "entityType">): Promise<PendingOperation[]> {
+  const rows = hasDurableOutbox()
+    ? await offlineDb.operations.where("entityId").equals(operation.entityId).sortBy("createdAt")
+    : (await pendingOperations()).filter((row) => row.entityId === operation.entityId);
+  return rows.filter((row) => row.entityType === operation.entityType);
+}
+
+let memoryTransaction = Promise.resolve();
+
+async function outboxTransaction<T>(run: () => Promise<T>): Promise<T> {
+  if (hasDurableOutbox()) return await offlineDb.transaction("rw", offlineDb.operations, run);
+  const result = memoryTransaction.then(run);
+  memoryTransaction = result.then(() => undefined, () => undefined);
+  return await result;
 }
 
 export async function saveCompactedPendingOperation(operation: PendingOperation): Promise<PendingOperation | null> {
-  const operations = await pendingOperations();
-  const existing = operations.filter((candidate) => candidate.entityId === operation.entityId);
+  return (await enqueuePendingOperation(operation)).operation;
+}
+
+export async function enqueuePendingOperation(operation: PendingOperation) {
+  return await outboxTransaction(async () => {
+    const existing = await entityOperations(operation);
+    const latest = existing.at(-1);
+    const isTask = operation.entityType === "task";
+    const queued = await compactOperation(isTask ? { ...operation, sent: false } : operation, existing);
+    return {
+      operation: queued,
+      statusChanged: !queued || !latest || latest.state !== queued.state ||
+        (isTask && queued.createdAt !== latest.createdAt)
+    };
+  });
+}
+
+export async function claimTaskOperation(entityId: string, expectedId?: string): Promise<PendingOperation | undefined> {
+  return await outboxTransaction(async () => {
+    const [next] = await entityOperations({ entityType: "task", entityId });
+    if (!next || next.retryable === false || (expectedId && next.operationId !== expectedId)) return undefined;
+    if (next.sent !== true) {
+      if (hasDurableOutbox()) await offlineDb.operations.update(next.operationId, { sent: true });
+      else memoryOperations.set(next.operationId, { ...next, sent: true });
+    }
+    return next;
+  });
+}
+
+async function compactOperation(operation: PendingOperation, existing: PendingOperation[]): Promise<PendingOperation | null> {
+  if (operation.entityType === "task") {
+    const latest = existing.at(-1);
+    // A sent operation or a different action is a barrier to compaction.
+    existing = latest?.sent === false ? [latest] : [];
+    if (latest && operation.createdAt <= latest.createdAt) {
+      operation = { ...operation, createdAt: new Date(Date.parse(latest.createdAt) + 1).toISOString() };
+    }
+  }
   const pendingCreate = existing.find((candidate) => candidate.method === "POST" && !candidate.path.endsWith("/complete"));
 
   if (pendingCreate && operation.method === "PATCH") {
@@ -120,8 +178,10 @@ export async function saveCompactedPendingOperation(operation: PendingOperation)
   const sameMethod = existing.find((candidate) => candidate.method === operation.method && candidate.path === operation.path);
   if (sameMethod && sameBody(sameMethod.body, operation.body)) return sameMethod;
   if (sameMethod && operation.method === "PATCH") {
-    const compacted = compactPatch(sameMethod, operation);
-    await removePendingOperation(sameMethod.operationId);
+    // An unsent task PATCH can be replaced by a single put; the send claim makes it immutable.
+    const reuseId = operation.entityType === "task";
+    const compacted = compactPatch(sameMethod, reuseId ? { ...operation, operationId: sameMethod.operationId, createdAt: sameMethod.createdAt } : operation);
+    if (!reuseId || !compacted) await removePendingOperation(sameMethod.operationId);
     if (!compacted) return null;
     await savePendingOperation(compacted);
     return compacted;
@@ -144,7 +204,7 @@ function compactPatch(existing: PendingOperation | null, operation: PendingOpera
   const merged = { ...(existing ? bodyWithoutOperationId(existing.body) : {}), ...operationBody };
 
   for (const key of Object.keys(merged)) {
-    if (Object.prototype.hasOwnProperty.call(base, key) && JSON.stringify(merged[key]) === JSON.stringify(base[key])) {
+    if (Object.prototype.hasOwnProperty.call(base, key) && sameValue(merged[key], base[key])) {
       delete merged[key];
     }
   }

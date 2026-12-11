@@ -7,7 +7,7 @@ import MultiSelect from "primevue/multiselect";
 import Select from "primevue/select";
 import Textarea from "primevue/textarea";
 import { addDays, type Attachment, type Recurrence, type RecurrenceEnd, type TaskLink } from "@its-personal/shared";
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { File, FileArchive, FileAudio, FileCode, FileImage, FileSpreadsheet, FileText, FileVideo, Globe, Trash2, X } from "lucide-vue-next";
 import { loadAttachmentUrl, openAttachment, uploadAttachment } from "../services/api.js";
 import { usePlannerStore } from "../stores/planner.js";
@@ -31,7 +31,8 @@ const uploadingAttachment = ref(false);
 const attachmentPreviewUrls = ref<Record<string, string>>({});
 const pendingItemRemoval = ref<{ type: "link"; item: TaskLink } | { type: "attachment"; item: Attachment } | null>(null);
 let attachmentPreviewLoad = 0;
-let notesSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let notesSaveTimer: ReturnType<typeof setTimeout> | undefined;
+let notesDraft: { taskId: string; text: string } | undefined;
 let syncedTaskId: string | null = null;
 let syncedNotes = "";
 let syncedRecurrenceDate = "";
@@ -50,11 +51,12 @@ const recurrenceEndOptions = [
 ];
 
 const task = computed(() => planner.selectedTask);
+const taskId = computed(() => task.value?.id);
 const taskLinks = computed(() => planner.links
-  .filter((link) => link.taskId === task.value?.id && !link.deletedAt)
+  .filter((link) => link.taskId === taskId.value && !link.deletedAt)
   .map((link) => ({ ...link, preview: linkPreview(link.url) })));
 const taskAttachments = computed(() => planner.attachments
-  .filter((attachment) => attachment.taskId === task.value?.id && !attachment.deletedAt)
+  .filter((attachment) => attachment.taskId === taskId.value && !attachment.deletedAt)
   .map((attachment) => ({ ...attachment, icon: attachmentIcon(attachment.mimeType) })));
 const tagOptions = computed(() => planner.activeTags);
 const editingLink = computed(() => taskLinks.value.find((link) => link.id === editingLinkId.value) ?? null);
@@ -65,7 +67,7 @@ function closeLinkNote() {
   notePendingRemoval.value = false;
 }
 
-watch(() => task.value?.id, closeLinkNote);
+watch(taskId, closeLinkNote);
 watch(editingLink, (link) => { if (!link) closeLinkNote(); });
 
 function openLinkNote(link: TaskLink) {
@@ -101,6 +103,7 @@ watch(() => taskAttachments.value.filter((attachment) => attachment.mimeType.sta
 
 watch(task, (value) => {
   const changedTask = value?.id !== syncedTaskId;
+  if (changedTask) flushNotesDraft();
   syncedTaskId = value?.id ?? null;
   const nextNotes = value?.notes ?? "";
   title.value = value?.title ?? "";
@@ -114,7 +117,7 @@ watch(task, (value) => {
     recurrenceDate.value = nextRecurrenceDate;
     syncedRecurrenceDate = nextRecurrenceDate;
   }
-  if (changedTask || notes.value === syncedNotes || notes.value === nextNotes) {
+  if (changedTask || notes.value === nextNotes || (notes.value === syncedNotes && planner.taskWriteError?.taskId !== value?.id)) {
     notes.value = nextNotes;
     syncedNotes = nextNotes;
   }
@@ -130,28 +133,34 @@ watch(task, (value) => {
   }
 }, { immediate: true });
 
-watch(notes, (value) => {
+function clearNotesDraft() {
+  clearTimeout(notesSaveTimer);
+  notesSaveTimer = undefined;
+  notesDraft = undefined;
+}
+
+function flushNotesDraft() {
+  const draft = notesDraft;
+  clearNotesDraft();
+  if (draft) void planner.updateTask(draft.taskId, { notes: draft.text }, shouldQueueNotesImmediately(draft.taskId));
+}
+
+function updateNotes(value: string) {
+  notes.value = value;
+  clearNotesDraft();
   if (!task.value || value === task.value.notes) return;
-  if (notesSaveTimer) clearTimeout(notesSaveTimer);
-  const taskId = task.value.id;
-  if (shouldQueueNotesImmediately(taskId)) {
-    void planner.updateTask(taskId, { notes: value });
-    notesSaveTimer = null;
-    return;
-  }
-  notesSaveTimer = setTimeout(() => {
-    planner.updateTask(taskId, { notes: value });
-    notesSaveTimer = null;
-  }, 500);
-});
+  notesDraft = { taskId: task.value.id, text: value };
+  if (shouldQueueNotesImmediately(notesDraft.taskId)) flushNotesDraft();
+  else notesSaveTimer = setTimeout(flushNotesDraft, 500);
+}
+
+onMounted(() => window.addEventListener("offline", flushNotesDraft));
 
 onBeforeUnmount(() => {
+  window.removeEventListener("offline", flushNotesDraft);
   attachmentPreviewLoad += 1;
   clearAttachmentPreviews();
-  if (notesSaveTimer) clearTimeout(notesSaveTimer);
-  if (task.value && notes.value !== task.value.notes) {
-    planner.updateTask(task.value.id, { notes: notes.value });
-  }
+  flushNotesDraft();
 });
 
 function clearAttachmentPreviews() {
@@ -160,14 +169,16 @@ function clearAttachmentPreviews() {
 }
 
 async function save() {
-  if (!task.value) return;
-  await planner.updateTask(task.value.id, {
+  const current = task.value;
+  if (!current) return;
+  clearNotesDraft();
+  await planner.updateTask(current.id, {
     title: title.value,
-    dueDate: dueDate.value || task.value.dueDate,
-    recurrenceDate: task.value.recurrence.type === "none" ? task.value.recurrenceDate : recurrenceDate.value || dueDate.value || task.value.dueDate,
+    dueDate: dueDate.value || current.dueDate,
+    recurrenceDate: current.recurrence.type === "none" ? current.recurrenceDate : recurrenceDate.value || dueDate.value || current.dueDate,
     notes: notes.value
   });
-  planner.selectedTaskId = null;
+  if (planner.selectedTaskId === current.id && planner.taskWriteError?.taskId !== current.id) planner.selectedTaskId = null;
 }
 
 function requestTomorrowSave() {
@@ -323,6 +334,7 @@ async function confirmItemRemoval() {
 
 async function confirmRemove() {
   if (!task.value) return;
+  clearNotesDraft();
   await planner.deleteTask(task.value.id);
   taskPendingRemoval.value = false;
   planner.selectedTaskId = null;
@@ -345,7 +357,8 @@ function openSubtaskDialog() {
     <div class="field-stack">
       <label>Title<Textarea v-model="title" rows="2" auto-resize /></label>
       <label>Due date<InputText :model-value="dueDate" type="date" :disabled="task.recurrence.type !== 'none' && recurrenceEnds.type === 'date'" @update:model-value="updateDueDate" /></label>
-      <label>Notes<Textarea v-model="notes" class="notes-textarea" rows="5" /></label>
+      <label>Notes<Textarea :model-value="notes" class="notes-textarea" rows="5" @update:model-value="updateNotes" /></label>
+      <p v-if="planner.taskWriteError?.taskId === task.id" role="alert">{{ planner.taskWriteError.message }}</p>
       <label>Recurrence
         <Select
           :model-value="task.recurrence.type"

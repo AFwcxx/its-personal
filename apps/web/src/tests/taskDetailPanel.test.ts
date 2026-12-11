@@ -316,7 +316,7 @@ describe("TaskDetailPanel recurrence", () => {
     expect(wrapper.text()).not.toContain("Set tmrw + save");
   });
 
-  it("queues note edits immediately for pending tasks so offline notes survive refresh", async () => {
+  it("persists note edits immediately for pending tasks without requesting an immediate send", async () => {
     const planner = usePlannerStore();
     planner.tasks = [baseTask];
     planner.selectedTaskId = baseTask.id;
@@ -339,7 +339,8 @@ describe("TaskDetailPanel recurrence", () => {
 
     await wrapper.findAll("textarea")[1]!.setValue("Keep this note");
 
-    expect(planner.updateTask).toHaveBeenCalledWith(baseTask.id, { notes: "Keep this note" });
+    expect(planner.updateTask).toHaveBeenCalledWith(baseTask.id, { notes: "Keep this note" }, true);
+    wrapper.unmount();
   });
 
   it("does not overwrite active note edits when the same task refreshes with older notes", async () => {

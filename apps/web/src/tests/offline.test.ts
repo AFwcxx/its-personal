@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { clearPendingOperations, markPendingOperationFailed, pendingOperations, saveCompactedPendingOperation, type PendingOperation } from "../services/offline.js";
+import { claimTaskOperation, clearPendingOperations, markPendingOperationFailed, pendingOperations, saveCompactedPendingOperation, type PendingOperation } from "../services/offline.js";
 
 function operation(patch: Partial<PendingOperation>): PendingOperation {
   const pending: PendingOperation = {
@@ -33,14 +33,14 @@ describe("offline outbox compaction", () => {
     expect(operations[0]?.operationId).toBe("op-1");
   });
 
-  it("compacts repeated updates to the latest changed value", async () => {
+  it("replaces the unsent patch in place with the latest changed value", async () => {
     await saveCompactedPendingOperation(operation({ operationId: "op-1", body: { operationId: "op-1", title: "First" } }));
     await saveCompactedPendingOperation(operation({ operationId: "op-2", body: { operationId: "op-2", title: "Second" } }));
 
     const operations = await pendingOperations();
 
     expect(operations).toHaveLength(1);
-    expect(operations[0]?.operationId).toBe("op-2");
+    expect(operations[0]?.operationId).toBe("op-1");
     expect(operations[0]?.body.title).toBe("Second");
   });
 
@@ -51,8 +51,7 @@ describe("offline outbox compaction", () => {
     const operations = await pendingOperations();
 
     expect(operations).toHaveLength(1);
-    expect(operations[0]?.operationId).toBe("op-2");
-    expect(operations[0]?.body).toMatchObject({ operationId: "op-2", title: "First", notes: "Keep this" });
+    expect(operations[0]?.body).toMatchObject({ operationId: "op-1", title: "First", notes: "Keep this" });
   });
 
   it("drops fields that return to their original synced value", async () => {
@@ -62,7 +61,7 @@ describe("offline outbox compaction", () => {
     const operations = await pendingOperations();
 
     expect(operations).toHaveLength(1);
-    expect(operations[0]?.body).toEqual({ notes: "Keep", operationId: "op-2" });
+    expect(operations[0]?.body).toEqual({ notes: "Keep", operationId: "op-1" });
     expect(operations[0]?.base).toMatchObject({ title: "Original", notes: "" });
   });
 
@@ -115,6 +114,27 @@ describe("offline outbox compaction", () => {
     await saveCompactedPendingOperation(operation({ operationId: "op-delete", method: "DELETE", body: { operationId: "op-delete" } }));
 
     expect(await pendingOperations()).toEqual([]);
+  });
+
+  it("keeps the latest text and unrelated fields when writes overlap in the same millisecond", async () => {
+    await Promise.all([
+      saveCompactedPendingOperation(operation({ body: { title: "New name" }, base: { title: "Old name" } })),
+      saveCompactedPendingOperation(operation({ operationId: "op-2", body: { notes: "AB" }, base: { notes: "A" } })),
+      saveCompactedPendingOperation(operation({ operationId: "op-3", body: { notes: "ABC" }, base: { notes: "AB" } }))
+    ]);
+    expect(await pendingOperations()).toMatchObject([{ body: { title: "New name", notes: "ABC" }, base: { title: "Old name", notes: "A" } }]);
+  });
+
+  it.each(["PATCH", "POST"] as const)("does not mutate a claimed %s or elide an undo behind it", async (method) => {
+    const path = method === "POST" ? "/api/planner/tasks" : "/api/planner/tasks/task-1";
+    await saveCompactedPendingOperation(operation({ method, path, body: { notes: "AB" }, base: { notes: "A" } }));
+    await claimTaskOperation("task-1", "op-1");
+    await saveCompactedPendingOperation(operation({ operationId: "op-2", body: { notes: "A" }, base: { notes: "AB" } }));
+    expect(await claimTaskOperation("task-1", "op-2")).toBeUndefined();
+    expect(await pendingOperations()).toMatchObject([
+      { operationId: "op-1", sent: true, method, body: { notes: "AB" } },
+      { operationId: "op-2", sent: false, method: "PATCH", body: { notes: "A" } }
+    ]);
   });
 
   it("marks validation failures as non-retryable pending failures", async () => {

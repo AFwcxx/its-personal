@@ -1,10 +1,13 @@
 import { addDays, normalizeRecurrence, overdueTasks, plannerTasksForDate, scheduledTasksForDate, sortPlannerItems, todayISO, visibleArchiveItems, type Attachment, type PlannerSnapshot, type Subtask, type Tag, type Task, type TaskLink, type Tracker, type TrackerMark } from "@its-personal/shared";
 import { defineStore } from "pinia";
 import { cachedSnapshot, deleteAttachment as deleteAttachmentRequest, loadPlannerChangeVersion, loadSnapshot, plannerApi } from "../services/api.js";
-import { generateLocalId, hasDurableOutbox, markPendingOperationFailed, pendingOperations, removeFailedPendingOperations, removePendingOperation, saveCompactedPendingOperation, sendPendingOperation, shouldShowOfflineDialog, type PendingOperation, type PendingState } from "../services/offline.js";
+import { claimTaskOperation, enqueuePendingOperation, generateLocalId, hasDurableOutbox, markPendingOperationFailed, pendingOperations, removeFailedPendingOperations, removePendingOperation, saveCompactedPendingOperation, sendPendingOperation, shouldShowOfflineDialog, type PendingOperation, type PendingState } from "../services/offline.js";
 import { useSessionStore } from "./session.js";
 
 const subtaskReorderDebounceMs = 250;
+const taskNotesSendDelayMs = 500;
+const taskNotesSendTimers = new WeakMap<object, Map<string, ReturnType<typeof setTimeout>>>();
+const taskSendLocks = new Map<string, Promise<unknown>>();
 let subtaskReorderRevision = 0;
 const pendingSubtaskReorders = new Map<string, { orderedIds: string[]; revision: number; timer: ReturnType<typeof setTimeout> | null; inFlight: boolean }>();
 
@@ -28,6 +31,8 @@ export const usePlannerStore = defineStore("planner", {
     failedSyncCount: 0,
     retryableFailedSyncCount: 0,
     savedOfflineDialogVisible: false,
+    taskWriteError: null as { taskId: string; operationId?: string; message: string } | null,
+    taskNotesVersion: 0,
     changeVersion: null as number | null
   }),
   getters: {
@@ -59,20 +64,17 @@ export const usePlannerStore = defineStore("planner", {
       this.status = "loading";
       try {
         await this.syncPending();
-        this.apply(await loadSnapshot());
-        await this.applyPendingProjection();
+        const notesVersion = this.taskNotesVersion;
+        const isCurrent = () => notesVersion === this.taskNotesVersion;
+        await this.applyPendingProjection(await loadSnapshot(isCurrent), isCurrent);
         this.status = "idle";
-        await this.refreshPendingStatus();
       } catch (error) {
         const cached = cachedSnapshot();
         if (cached) {
-          this.apply(cached);
-          await this.applyPendingProjection();
+          await this.applyPendingProjection(cached);
           this.status = "offline";
-          await this.refreshPendingStatus();
         } else {
-          this.apply({ tasks: [], subtasks: [], tags: [], links: [], attachments: [], today: this.currentDate });
-          await this.applyPendingProjection();
+          await this.applyPendingProjection({ tasks: [], subtasks: [], tags: [], links: [], attachments: [], today: this.currentDate });
           if (this.pendingCount > 0) {
             this.status = "offline";
           } else {
@@ -116,7 +118,7 @@ export const usePlannerStore = defineStore("planner", {
         createdAt: now,
         updatedAt: now
       });
-      if (saved) this.tasks = this.tasks.map((candidate) => candidate.id === id ? saved : candidate);
+      if (saved) this.tasks = this.tasks.map((candidate) => candidate.id === id ? preserveNewerNotes(candidate, task, saved) : candidate);
       return saved ?? task;
     },
     async createSubtask(taskId: string, title: string) {
@@ -144,14 +146,18 @@ export const usePlannerStore = defineStore("planner", {
       if (task?.subtasksCollapsed) await this.setSubtasksCollapsed(taskId, false);
       return subtask;
     },
-    async updateTask(id: string, patch: Partial<Task>) {
-      const current = this.tasks.find((candidate) => candidate.id === id);
-      if (!current) return await this.writeOperation<Task>({ operationId: generateLocalId("op"), entityType: "task", entityId: id, method: "PATCH", path: `/api/planner/tasks/${id}`, body: patch, state: "pending", retryable: true, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
-      const optimistic = { ...current, ...patch, updatedAt: new Date().toISOString() };
-      this.tasks = this.tasks.map((candidate) => candidate.id === id ? optimistic : candidate);
+    async updateTask(id: string, patch: Partial<Task>, deferSend = false) {
+      if (typeof patch.notes === "string") this.taskNotesVersion++;
+      const index = this.tasks.findIndex((candidate) => candidate.id === id);
+      const current = this.tasks[index];
+      const now = new Date().toISOString();
+      const optimistic = current && { ...current, ...patch, updatedAt: now };
+      if (optimistic) this.tasks[index] = optimistic;
+      const optimisticEntry = this.tasks[index];
       const operationId = generateLocalId("op");
-      const task = await this.writeOperation<Task>({ operationId, entityType: "task", entityId: id, method: "PATCH", path: `/api/planner/tasks/${id}`, body: { ...patch, operationId }, base: baseForPatch(current, patch), state: "pending", retryable: true, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
-      if (task) this.tasks = this.tasks.map((candidate) => candidate.id === id ? reconcileTaskResponse(candidate, optimistic, task, patch) : candidate);
+      const task = await this.writeOperation<Task>({ operationId, entityType: "task", entityId: id, method: "PATCH", path: `/api/planner/tasks/${id}`, body: { ...patch, operationId }, ...(current && { base: baseForPatch(current, patch) }), state: "pending", retryable: true, createdAt: now, updatedAt: now }, deferSend);
+      if (task && optimistic) this.tasks = this.tasks.map((candidate) => candidate.id === id ? reconcileTaskResponse(candidate, optimistic, task, patch) : candidate);
+      if (this.taskWriteError?.operationId === operationId && this.tasks[index] === optimisticEntry && current) this.tasks[index] = current;
       return task ?? optimistic;
     },
     async updateSubtask(id: string, patch: Partial<Subtask>) {
@@ -171,7 +177,7 @@ export const usePlannerStore = defineStore("planner", {
       this.tasks = this.tasks.map((candidate) => candidate.id === id ? { ...candidate, completedAt, updatedAt: completedAt } : candidate);
       const operationId = generateLocalId("op");
       const task = await this.writeOperation<Task>({ operationId, entityType: "task", entityId: id, method: "POST", path: `/api/planner/tasks/${id}/complete`, body: { operationId, completedAt }, state: "pending", retryable: true, createdAt: completedAt, updatedAt: completedAt });
-      if (task) this.tasks = this.tasks.map((candidate) => candidate.id === id ? task : candidate);
+      if (task) this.tasks = this.tasks.map((candidate) => candidate.id === id ? preserveNewerNotes(candidate, current, task) : candidate);
       return true;
     },
     async toggleSubtask(id: string) {
@@ -311,9 +317,10 @@ export const usePlannerStore = defineStore("planner", {
       const operationId = generateLocalId("op");
       await this.writeOperation({ operationId, entityType: "tracker-mark", entityId: `tracker-mark:${trackerId}:${date}`, method: "PATCH", path: `/api/planner/trackers/${trackerId}/marks/${date}`, body: { operationId, trackerId, date, completed }, base: { completed: Boolean(existing) }, state: "pending", retryable: true, createdAt: now, updatedAt: now });
     },
-    async writeOperation<T>(operation: PendingOperation) {
+    async writeOperation<T>(operation: PendingOperation, deferSend = false) {
       const isJsdom = typeof navigator !== "undefined" && navigator.userAgent.includes("jsdom");
       if (isJsdom && !hasDurableOutbox()) return await this.writeOperationDirect<T>(operation);
+      if (operation.entityType === "task") return await this.writeTaskOperation<T>(operation, deferSend);
       const compacted = await saveCompactedPendingOperation(operation);
       if (!compacted) {
         await this.refreshPendingStatus();
@@ -347,6 +354,59 @@ export const usePlannerStore = defineStore("planner", {
         return undefined;
       }
     },
+    async writeTaskOperation<T>(operation: PendingOperation, deferSend: boolean): Promise<T | undefined> {
+      const noteEdit = typeof operation.body.notes === "string";
+      let queued: Awaited<ReturnType<typeof enqueuePendingOperation>>;
+      try {
+        queued = await enqueuePendingOperation(operation);
+      } catch {
+        this.taskWriteError = { taskId: operation.entityId, operationId: operation.operationId, message: "Could not save the task on this device. Keep this page open and try again." };
+        return undefined;
+      }
+      if (noteEdit && this.taskWriteError?.taskId === operation.entityId) this.taskWriteError = null;
+      if (queued.operation && deferSend && navigator.onLine !== false) this.scheduleTaskNotesSend(operation.entityId);
+      if (navigator.onLine === false || deferSend || !queued.operation) {
+        if (queued.statusChanged || !this.pendingEntityStates[operation.entityId]) await this.refreshPendingStatus();
+        if (queued.operation && !hasDurableOutbox() && noteEdit) {
+          this.taskWriteError = { taskId: operation.entityId, message: "Offline storage is unavailable. Keep this page open and save again when online." };
+        } else if (queued.operation && navigator.onLine === false && shouldShowOfflineDialog()) {
+          this.savedOfflineDialogVisible = true;
+        }
+        return undefined;
+      }
+      const target = queued.operation;
+      const response = await this.flushTaskWrites(operation.entityId, target.operationId, noteEdit);
+      return response && response.status !== 204 ? await response.json() as T : undefined;
+    },
+    scheduleTaskNotesSend(id: string) {
+      const timers = taskNotesSendTimers.get(this) ?? new Map<string, ReturnType<typeof setTimeout>>();
+      taskNotesSendTimers.set(this, timers);
+      clearTimeout(timers.get(id));
+      timers.set(id, setTimeout(() => {
+        timers.delete(id);
+        void this.flushTaskWrites(id);
+      }, taskNotesSendDelayMs));
+    },
+    async flushTaskWrites(id: string, targetId?: string, noteEdit = true): Promise<Response | undefined> {
+      try {
+        return await withTaskSendLock(id, async () => {
+          while (navigator.onLine !== false && (targetId || !taskNotesSendTimers.get(this)?.has(id))) {
+            const result = await sendNextTaskOperation(this, id);
+            if (!result || result.locked) return undefined;
+            if (result.operationId === targetId) return result.response;
+          }
+        });
+      } catch {
+        if (hasDurableOutbox() || !noteEdit) {
+          if (shouldShowOfflineDialog()) this.savedOfflineDialogVisible = true;
+        } else {
+          this.taskWriteError = { taskId: id, message: "The task could not be synced and offline storage is unavailable. Keep this page open and try again." };
+        }
+        return undefined;
+      } finally {
+        await this.refreshPendingStatus();
+      }
+    },
     async writeOperationDirect<T>(operation: PendingOperation) {
       const body = { ...operation.body };
       delete body.operationId;
@@ -371,11 +431,17 @@ export const usePlannerStore = defineStore("planner", {
       return undefined as T;
     },
     async refreshPendingStatus() {
-      const operations = await pendingOperations();
+      this.applyPendingStatus(await pendingOperations());
+    },
+    applyPendingStatus(operations: PendingOperation[]) {
       this.pendingCount = operations.length;
       this.failedSyncCount = operations.filter((operation) => operation.state === "failed").length;
       this.retryableFailedSyncCount = operations.filter((operation) => operation.state === "failed" && operation.retryable !== false).length;
-      this.pendingEntityStates = Object.fromEntries(operations.map((operation) => [operation.entityId, operation.state]));
+      const states: Record<string, PendingState> = {};
+      for (const { entityId, state } of operations) {
+        if (states[entityId] !== "failed") states[entityId] = state;
+      }
+      this.pendingEntityStates = states;
     },
     async refreshIfChanged() {
       const version = await loadPlannerChangeVersion();
@@ -392,12 +458,14 @@ export const usePlannerStore = defineStore("planner", {
       await removeFailedPendingOperations();
       await this.refresh();
     },
-    async applyPendingProjection() {
+    async applyPendingProjection(snapshot?: PlannerSnapshot, isCurrent: () => boolean = () => true) {
       const operations = await pendingOperations();
+      if (!isCurrent()) return;
+      if (snapshot) this.apply(snapshot);
       for (const operation of operations) {
         this.applyPendingOperation(operation);
       }
-      await this.refreshPendingStatus();
+      this.applyPendingStatus(operations);
     },
     applyPendingOperation(operation: PendingOperation) {
       if (operation.entityType === "task") {
@@ -505,6 +573,13 @@ export const usePlannerStore = defineStore("planner", {
       const operations = await pendingOperations();
       for (const operation of operations) {
         if (operation.retryable === false) continue;
+        if (operation.entityType === "task") {
+          const waitingForNote = operation.method === "PATCH" && taskNotesSendTimers.get(this)?.has(operation.entityId);
+          if (navigator.onLine === false || waitingForNote) continue;
+          const result = await withTaskSendLock(operation.entityId, () => sendNextTaskOperation(this, operation.entityId, operation.operationId)).catch(() => undefined);
+          if (result?.locked) break;
+          continue;
+        }
         try {
           const session = useSessionStore();
           const response = await sendPendingOperation(operation, session);
@@ -532,6 +607,39 @@ export const usePlannerStore = defineStore("planner", {
     }
   }
 });
+
+async function withTaskSendLock<T>(id: string, send: () => Promise<T>): Promise<T> {
+  if (navigator.locks) return await navigator.locks.request(`its-personal-task:${id}`, send);
+  const previous = taskSendLocks.get(id) ?? Promise.resolve();
+  const current = previous.catch(() => undefined).then(send);
+  taskSendLocks.set(id, current);
+  try {
+    return await current;
+  } finally {
+    if (taskSendLocks.get(id) === current) taskSendLocks.delete(id);
+  }
+}
+
+async function sendNextTaskOperation(planner: ReturnType<typeof usePlannerStore>, id: string, expectedId?: string) {
+  const operation = await claimTaskOperation(id, expectedId);
+  if (!operation) return undefined;
+  const session = useSessionStore();
+  const response = await sendPendingOperationWithTimeout(operation, session);
+  if (response.status === 401) {
+    session.lockLocal();
+    return { operationId: operation.operationId, locked: true };
+  }
+  if (!response.ok) {
+    // A server error can leave the outcome unknown. Keep the sent head for an identical retry.
+    if (response.status >= 500) throw new Error("Task write failed");
+    await markPendingOperationFailed(operation.operationId, false);
+    return { operationId: operation.operationId };
+  }
+  // A snapshot fetched before this acknowledgement may not contain the note we are about to dequeue.
+  if (typeof operation.body.notes === "string") planner.taskNotesVersion++;
+  await removePendingOperation(operation.operationId);
+  return { operationId: operation.operationId, response };
+}
 
 function queueSubtaskReorder(planner: ReturnType<typeof usePlannerStore>, taskId: string, orderedIds: string[]): void {
   const entry = pendingSubtaskReorders.get(taskId) ?? { orderedIds, revision: 0, timer: null, inFlight: false };
@@ -587,10 +695,15 @@ function baseForPatch<T extends Record<string, unknown>>(current: T, patch: Part
 const immediateWriteTimeoutMs = 1500;
 
 async function sendPendingOperationWithTimeout(operation: PendingOperation, session: ReturnType<typeof useSessionStore>): Promise<Response> {
-  return await Promise.race([
-    sendPendingOperation(operation, session),
-    new Promise<Response>((_, reject) => setTimeout(() => reject(new Error("Write attempt timed out")), immediateWriteTimeoutMs))
-  ]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      sendPendingOperation(operation, session),
+      new Promise<Response>((_, reject) => { timer = setTimeout(() => reject(new Error("Write attempt timed out")), immediateWriteTimeoutMs); })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function bodyWithoutOperationId(body: Record<string, unknown>): Record<string, unknown> {
@@ -608,10 +721,14 @@ function normalizeTask(task: Task): Task {
   };
 }
 
+function preserveNewerNotes(current: Task, submitted: Task, response: Task): Task {
+  return current.notes === submitted.notes ? response : { ...response, notes: current.notes };
+}
+
 function reconcileTaskResponse(current: Task, optimistic: Task, response: Task, patch: Partial<Task>): Task {
   const reconciled = { ...response };
   for (const key of Object.keys(current) as Array<keyof Task>) {
-    if (!Object.prototype.hasOwnProperty.call(patch, key) || JSON.stringify(current[key]) !== JSON.stringify(optimistic[key])) {
+    if (!Object.prototype.hasOwnProperty.call(patch, key) || (key === "notes" ? current.notes !== optimistic.notes : JSON.stringify(current[key]) !== JSON.stringify(optimistic[key]))) {
       reconciled[key] = current[key] as never;
     }
   }

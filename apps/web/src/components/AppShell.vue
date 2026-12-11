@@ -168,6 +168,7 @@ function closeTaskDetail() {
       </div>
     </aside>
     <main class="main">
+      <p v-if="planner.taskWriteError && planner.taskWriteError.taskId !== planner.selectedTask?.id" role="alert">{{ planner.taskWriteError.message }}</p>
       <slot />
     </main>
     <button

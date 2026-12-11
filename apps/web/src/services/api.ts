@@ -17,9 +17,9 @@ export async function apiJson<T>(path: string, init: RequestInit = {}): Promise<
   return response.json() as Promise<T>;
 }
 
-export async function loadSnapshot(): Promise<PlannerSnapshot> {
+export async function loadSnapshot(shouldCache = () => true): Promise<PlannerSnapshot> {
   const snapshot = await apiJson<PlannerSnapshot>("/api/planner/snapshot");
-  localStorage.setItem("its-personal-last-snapshot", JSON.stringify(snapshot));
+  if (shouldCache()) localStorage.setItem("its-personal-last-snapshot", JSON.stringify(snapshot));
   return snapshot;
 }
 

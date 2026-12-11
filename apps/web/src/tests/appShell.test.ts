@@ -92,6 +92,44 @@ describe("AppShell", () => {
     expect(planner.selectedTaskId).toBeNull();
   });
 
+  it.each([".detail-close-button", ".detail-backdrop", "switch", "offline"])("keeps an online note on its original task across %s", async (action) => {
+    const planner = usePlannerStore();
+    planner.tasks = [task({ notes: "A" }), task({ id: "other", notes: "Other note" })];
+    planner.selectedTaskId = "task";
+    vi.spyOn(planner, "writeOperation").mockResolvedValue(undefined);
+    useSettingsStore().loadState = "loaded";
+    const wrapper = mount(AppShell, { global: { stubs: {
+      Button: { props: ["label"], template: "<button type='button' @click='$emit(\"click\")'>{{ label }}<slot /></button>" },
+      Dialog: true, FileUpload: true, InputText: true, MultiSelect: true, Select: true,
+      Textarea: { props: ["modelValue"], template: "<textarea :value='modelValue' @input='$emit(\"update:modelValue\", $event.target.value)' />" }
+    } } });
+
+    const notes = () => wrapper.get<HTMLTextAreaElement>("textarea.notes-textarea");
+    await notes().setValue("AB");
+    await notes().setValue("A");
+    await vi.advanceTimersByTimeAsync(501);
+    expect(planner.writeOperation).not.toHaveBeenCalled();
+    expect(planner.tasks[0]?.notes).toBe("A");
+
+    await notes().setValue("AB");
+    expect(planner.writeOperation).not.toHaveBeenCalled();
+    if (action === "offline") {
+      const onLine = vi.spyOn(window.navigator, "onLine", "get").mockReturnValue(false);
+      window.dispatchEvent(new Event("offline"));
+      onLine.mockRestore();
+      expect(planner.writeOperation).toHaveBeenCalledWith(expect.objectContaining({ entityId: "task", body: expect.objectContaining({ notes: "AB" }) }), true);
+    } else if (action === "switch") planner.selectedTaskId = "other";
+    else await wrapper.get(action).trigger("click");
+    await nextTick();
+    expect(planner.tasks.map(({ notes }) => notes)).toEqual(["AB", "Other note"]);
+    if (action === "switch") expect(notes().element.value).toBe("Other note");
+    planner.selectedTaskId = "task";
+    await nextTick();
+    expect(notes().element.value).toBe("AB");
+    await vi.advanceTimersByTimeAsync(501);
+    expect(planner.writeOperation).toHaveBeenCalledTimes(1);
+  });
+
   it("only polls and handles reconnects while the shell is mounted, including after navigation", async () => {
     const planner = usePlannerStore();
     planner.pendingCount = 1;
