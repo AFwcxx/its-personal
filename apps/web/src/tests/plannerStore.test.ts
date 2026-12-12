@@ -489,6 +489,68 @@ describe("planner store offline write responsiveness", () => {
     vi.useRealTimers();
   });
 
+  it.each(["single", "compacted"] as const)("clears the warning after acknowledging a %s deferred note write", async (mode) => {
+    const planner = usePlannerStore();
+    const original = task({ notes: "Original note" });
+    planner.tasks = [original];
+    const send = vi.fn(async () => new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", send);
+
+    if (mode === "compacted") await planner.updateTask(original.id, { notes: "First edit" }, true);
+    await planner.updateTask(original.id, { notes: "Final edit" }, true);
+    const queued = await pendingOperations();
+    expect(queued).toMatchObject([{ body: { notes: "Final edit" } }]);
+    expect(planner.taskWriteError).toMatchObject({ taskId: original.id, message: expect.stringContaining("Offline storage is unavailable") });
+    expect(send).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(send).toHaveBeenCalledExactlyOnceWith(expect.anything(), expect.objectContaining({
+      body: expect.stringContaining('"notes":"Final edit"')
+    }));
+    expect(await pendingOperations()).toEqual([]);
+    expect(planner.taskWriteError).toBeNull();
+    expect(planner.tasks[0]?.notes).toBe("Final edit");
+  });
+
+  it.each(["pending", "rejected", "other task"] as const)("keeps a newer %s edit's warning when an older write succeeds", async (mode) => {
+    const planner = usePlannerStore();
+    const original = task({ notes: "Original note" });
+    const newerTask = mode === "other task" ? task({ id: "other", notes: "Other note" }) : original;
+    planner.tasks = mode === "other task" ? [original, newerTask] : [original];
+    let acknowledgeOlder!: (response: Response) => void;
+    const olderResponse = new Promise<Response>((resolve) => { acknowledgeOlder = resolve; });
+    const send = vi.fn(async () => new Response(null, { status: 204 })).mockReturnValueOnce(olderResponse);
+    vi.stubGlobal("fetch", send);
+
+    await planner.updateTask(original.id, { notes: "Older edit" }, true);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(send).toHaveBeenCalledTimes(1);
+
+    if (mode === "rejected") vi.spyOn(offline, "enqueuePendingOperation").mockRejectedValueOnce(new Error("Storage rejected"));
+    await planner.updateTask(newerTask.id, { notes: "Newer edit" }, true);
+    const newerWarning = planner.taskWriteError;
+    expect(newerWarning).toMatchObject({
+      taskId: newerTask.id,
+      message: expect.stringContaining(mode === "rejected" ? "Could not save the task" : "Offline storage is unavailable")
+    });
+
+    acknowledgeOlder(new Response(null, { status: 204 }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(planner.taskWriteError).toBe(newerWarning);
+    if (mode === "rejected") {
+      expect(await pendingOperations()).toEqual([]);
+      expect(planner.taskNoteDrafts.get(original.id)).toMatchObject({ text: "Newer edit", rejected: true });
+    } else {
+      expect(await pendingOperations()).toMatchObject([{ entityId: newerTask.id, body: { notes: "Newer edit" } }]);
+      expect(planner.tasks.find(({ id }) => id === newerTask.id)?.notes).toBe("Newer edit");
+      await vi.advanceTimersByTimeAsync(500);
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(await pendingOperations()).toEqual([]);
+      expect(planner.taskWriteError).toBeNull();
+    }
+  });
+
   it.each(["create", "complete", "delete"] as const)("does not finalize a rejected %s and accepts an offline retry", async (action) => {
     const planner = usePlannerStore();
     const original = task({ id: "existing" });

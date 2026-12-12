@@ -41,7 +41,7 @@ export const usePlannerStore = defineStore("planner", {
     failedSyncCount: 0,
     retryableFailedSyncCount: 0,
     savedOfflineDialogVisible: false,
-    taskWriteError: null as { taskId: string; operationId?: string; action?: TaskAction; message: string } | null,
+    taskWriteError: null as { taskId: string; operationId?: string; action?: TaskAction; kind?: "memory-only"; message: string } | null,
     taskNoteDrafts: new Map<string, { text: string; operationId: string; rejected: boolean }>(),
     taskNotesVersion: 0,
     acknowledgedTaskNotes: new Map<string, string>(),
@@ -430,7 +430,12 @@ export const usePlannerStore = defineStore("planner", {
           if (notes?.latestId === operation.operationId) {
             if (this.taskNoteDrafts.get(id)?.operationId === operation.operationId) this.taskNoteDrafts.delete(id);
             if (queued.operation && !hasDurableOutbox() && (navigator.onLine === false || deferSend)) {
-              this.taskWriteError = { taskId: id, message: "Offline storage is unavailable. Keep this page open and save again when online." };
+              this.taskWriteError = {
+                taskId: id,
+                operationId: queued.operation.operationId,
+                kind: "memory-only",
+                message: "Offline storage is unavailable. Keep this page open and save again when online."
+              };
             } else if (this.taskWriteError?.taskId === id) {
               this.taskWriteError = null;
             }
@@ -766,6 +771,10 @@ async function sendNextTaskOperation(planner: ReturnType<typeof usePlannerStore>
     updateCachedTaskNotes(id, operation.body.notes);
   }
   await removePendingOperation(operation.operationId);
+  const warning = planner.taskWriteError;
+  if (warning?.kind === "memory-only" && warning.taskId === id && warning.operationId === operation.operationId) {
+    planner.taskWriteError = null;
+  }
   return { operationId: operation.operationId, response };
 }
 
