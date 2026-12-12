@@ -7,7 +7,8 @@ import * as offline from "../services/offline.js";
 import { usePlannerStore } from "../stores/planner.js";
 import { useSessionStore } from "../stores/session.js";
 
-vi.mock("../services/api.js", () => ({
+vi.mock("../services/api.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../services/api.js")>(),
   loadSnapshot: vi.fn(async () => ({ tasks: [], subtasks: [], tags: [], links: [], attachments: [] })),
   loadPlannerChangeVersion: vi.fn(async () => 0),
   cachedSnapshot: vi.fn(() => null),
@@ -755,9 +756,11 @@ describe("planner store offline write responsiveness", () => {
   });
 
   it.each([
-    { fallback: "cached", status: "offline" },
-    { fallback: "empty", status: "error" }
-  ])("keeps an acknowledged note when refresh fails with a $fallback fallback", async ({ fallback, status }) => {
+    { fallback: "cached", status: "offline", timing: "before" },
+    { fallback: "empty", status: "error", timing: "before" },
+    { fallback: "cached", status: "offline", timing: "during" },
+    { fallback: "empty", status: "error", timing: "during" }
+  ])("keeps a note acknowledged $timing a failed refresh with a $fallback fallback", async ({ fallback, status, timing }) => {
     const planner = usePlannerStore();
     const original = task({ notes: "Old note" });
     const updated = { ...original, notes: "New note" };
@@ -770,9 +773,10 @@ describe("planner store offline write responsiveness", () => {
     const send = vi.fn(async () => new Response(JSON.stringify(updated)));
     vi.stubGlobal("fetch", send);
 
+    if (timing === "before") await planner.updateTask(original.id, { notes: updated.notes });
     const refresh = planner.refresh();
     await vi.advanceTimersByTimeAsync(0);
-    await planner.updateTask(original.id, { notes: updated.notes });
+    if (timing === "during") await planner.updateTask(original.id, { notes: updated.notes });
     expect(await pendingOperations()).toEqual([]);
     rejectSnapshot(new TypeError("offline"));
     await refresh;
@@ -802,12 +806,63 @@ describe("planner store offline write responsiveness", () => {
 
     await planner.refresh();
 
-    // A cold load still needs the cache when there are no in-memory tasks to preserve.
-    expect(planner.tasks).toMatchObject([state === "already loaded" ? { id: original.id, notes: updated.notes } : { id: original.id }]);
+    expect(planner.tasks).toMatchObject([{ id: original.id, notes: updated.notes }]);
     expect(await pendingOperations()).toEqual([]);
     expect(planner.pendingCount).toBe(0);
     expect(planner.status).toBe("offline");
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("persists an acknowledged note even if the next load starts with a new store", async () => {
+    const original = task({ notes: "Old note" });
+    const snapshot = { tasks: [original], subtasks: [], tags: [], links: [], attachments: [] };
+    const key = "its-personal-last-snapshot";
+    localStorage.setItem(key, JSON.stringify(snapshot));
+    try {
+      const planner = usePlannerStore();
+      planner.tasks = [original];
+      const updated = { ...original, notes: "" };
+      const send = vi.fn(async () => new Response(JSON.stringify(updated)));
+      vi.stubGlobal("fetch", send);
+      await planner.updateTask(original.id, { notes: updated.notes });
+
+      setActivePinia(createPinia());
+      vi.mocked(cachedSnapshot).mockReturnValueOnce(JSON.parse(localStorage.getItem(key)!));
+      vi.mocked(loadSnapshot).mockRejectedValueOnce(new TypeError("offline"));
+      const restarted = usePlannerStore();
+      await restarted.refresh();
+
+      expect(restarted.tasks).toMatchObject([{ id: original.id, notes: "" }]);
+      expect(await pendingOperations()).toEqual([]);
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally {
+      localStorage.removeItem(key);
+    }
+  });
+
+  it("replays newer pending notes over acknowledgements and lets a successful snapshot supersede both", async () => {
+    const planner = usePlannerStore();
+    const original = task({ notes: "Old note" });
+    const updated = { ...original, notes: "Acknowledged note" };
+    planner.tasks = [original];
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(updated))));
+    await planner.updateTask(original.id, { notes: updated.notes });
+
+    const snapshot = { tasks: [original], subtasks: [], tags: [], links: [], attachments: [] };
+    Object.defineProperty(window.navigator, "onLine", { value: false, configurable: true });
+    await planner.updateTask(original.id, { notes: "Pending note" });
+    vi.mocked(cachedSnapshot).mockReturnValueOnce(snapshot);
+    vi.mocked(loadSnapshot).mockRejectedValueOnce(new TypeError("offline"));
+    await planner.refresh();
+    expect(planner.tasks[0]?.notes).toBe("Pending note");
+
+    await clearPendingOperations();
+    const remote = { ...snapshot, tasks: [{ ...original, notes: "Server note" }] };
+    vi.mocked(loadSnapshot).mockResolvedValueOnce(remote).mockRejectedValueOnce(new TypeError("offline"));
+    await planner.refresh();
+    vi.mocked(cachedSnapshot).mockReturnValueOnce(remote);
+    await planner.refresh();
+    expect(planner.tasks[0]?.notes).toBe("Server note");
   });
 
   it("does not restore cached notes if a note is acknowledged while fallback reads the outbox", async () => {

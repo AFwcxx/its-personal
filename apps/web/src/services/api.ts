@@ -17,9 +17,11 @@ export async function apiJson<T>(path: string, init: RequestInit = {}): Promise<
   return response.json() as Promise<T>;
 }
 
+const plannerSnapshotKey = "its-personal-last-snapshot";
+
 export async function loadSnapshot(shouldCache = () => true): Promise<PlannerSnapshot> {
   const snapshot = await apiJson<PlannerSnapshot>("/api/planner/snapshot");
-  if (shouldCache()) localStorage.setItem("its-personal-last-snapshot", JSON.stringify(snapshot));
+  if (shouldCache()) localStorage.setItem(plannerSnapshotKey, JSON.stringify(snapshot));
   return snapshot;
 }
 
@@ -33,8 +35,25 @@ export async function loadPlannerChangeVersion(): Promise<number> {
 }
 
 export function cachedSnapshot(): PlannerSnapshot | null {
-  const raw = localStorage.getItem("its-personal-last-snapshot");
-  return raw ? JSON.parse(raw) as PlannerSnapshot : null;
+  try {
+    const raw = localStorage.getItem(plannerSnapshotKey);
+    const snapshot = raw ? JSON.parse(raw) as PlannerSnapshot : null;
+    return Array.isArray(snapshot?.tasks) ? snapshot : null;
+  } catch {
+    return null;
+  }
+}
+
+export function updateCachedTaskNotes(id: string, notes: string): void {
+  const snapshot = cachedSnapshot();
+  const task = snapshot?.tasks.find((candidate) => candidate?.id === id);
+  if (!task || task.notes === notes) return;
+  task.notes = notes;
+  try {
+    localStorage.setItem(plannerSnapshotKey, JSON.stringify(snapshot));
+  } catch {
+    // The acknowledgement still stands if the fallback cache cannot be written.
+  }
 }
 
 export async function loadNotesSnapshot(): Promise<NotesSnapshot> {

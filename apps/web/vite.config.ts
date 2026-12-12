@@ -25,11 +25,7 @@ export default defineConfig({
       workbox: {
         globPatterns: ["**/*.{js,css,html,ico,png,svg}"],
         runtimeCaching: [
-          {
-            urlPattern: /\/api\/planner\/snapshot/,
-            handler: "NetworkFirst",
-            options: { cacheName: "planner-snapshot" }
-          },
+          // Let the planner store handle snapshot failures with its write-aware cache.
           {
             urlPattern: /\/api\/notes\/snapshot/,
             handler: "NetworkFirst",

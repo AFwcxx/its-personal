@@ -1,6 +1,6 @@
 import { addDays, normalizeRecurrence, overdueTasks, plannerTasksForDate, scheduledTasksForDate, sortPlannerItems, todayISO, visibleArchiveItems, type Attachment, type PlannerSnapshot, type Subtask, type Tag, type Task, type TaskLink, type Tracker, type TrackerMark } from "@its-personal/shared";
 import { defineStore } from "pinia";
-import { cachedSnapshot, deleteAttachment as deleteAttachmentRequest, loadPlannerChangeVersion, loadSnapshot, plannerApi } from "../services/api.js";
+import { cachedSnapshot, deleteAttachment as deleteAttachmentRequest, loadPlannerChangeVersion, loadSnapshot, plannerApi, updateCachedTaskNotes } from "../services/api.js";
 import { claimTaskOperation, enqueuePendingOperation, generateLocalId, hasDurableOutbox, hasPendingTaskCreate, markPendingOperationFailed, pendingOperations, removeFailedPendingOperations, removePendingOperation, saveCompactedPendingOperation, sendPendingOperation, shouldShowOfflineDialog, type PendingOperation, type PendingState } from "../services/offline.js";
 import { useSessionStore } from "./session.js";
 
@@ -42,6 +42,7 @@ export const usePlannerStore = defineStore("planner", {
     taskWriteError: null as { taskId: string; operationId?: string; action?: TaskAction; message: string } | null,
     taskNoteDrafts: new Map<string, { text: string; operationId: string; rejected: boolean }>(),
     taskNotesVersion: 0,
+    acknowledgedTaskNotes: new Map<string, string>(),
     changeVersion: null as number | null
   }),
   getters: {
@@ -82,17 +83,12 @@ export const usePlannerStore = defineStore("planner", {
         this.status = "idle";
       } catch (error) {
         const cached = cachedSnapshot();
-        if (cached) {
-          await this.applyPendingProjection(cached, isFallbackCurrent);
+        await this.applyPendingProjection(cached, isFallbackCurrent, true);
+        if (cached || this.pendingCount > 0) {
           this.status = "offline";
         } else {
-          await this.applyPendingProjection({ tasks: [], subtasks: [], tags: [], links: [], attachments: [], today: this.currentDate }, isFallbackCurrent);
-          if (this.pendingCount > 0) {
-            this.status = "offline";
-          } else {
-            this.status = "error";
-            this.error = error instanceof Error ? error.message : "Unable to load planner";
-          }
+          this.status = "error";
+          this.error = error instanceof Error ? error.message : "Unable to load planner";
         }
       }
     },
@@ -545,7 +541,7 @@ export const usePlannerStore = defineStore("planner", {
       await removeFailedPendingOperations();
       await this.refresh();
     },
-    async applyPendingProjection(snapshot?: PlannerSnapshot, isCurrent: () => boolean = () => true) {
+    async applyPendingProjection(snapshot: PlannerSnapshot | null, isCurrent: () => boolean, fallback = false) {
       const operations = await pendingOperations();
       if (!isCurrent()) return;
       const enqueues = taskEnqueues.get(this);
@@ -553,7 +549,21 @@ export const usePlannerStore = defineStore("planner", {
       const optimisticNotes = enqueues?.size
         ? new Map(this.tasks.filter(({ id }) => enqueues.get(id)?.notes).map(({ id, notes }) => [id, notes]))
         : undefined;
+      const acknowledged = this.acknowledgedTaskNotes;
+      // A note can be acknowledged for a task that was never in the cache.
+      const previous = fallback && snapshot && acknowledged.size
+        ? this.tasks.filter(({ id }) => acknowledged.has(id))
+        : [];
       if (snapshot) this.apply(snapshot);
+      if (!fallback) {
+        acknowledged.clear();
+      } else if (acknowledged.size) {
+        const ids = new Set(this.tasks.map(({ id }) => id));
+        this.tasks = [...this.tasks, ...previous.filter(({ id }) => !ids.has(id))].map((task) => {
+          const notes = acknowledged.get(task.id);
+          return notes !== undefined && notes !== task.notes ? { ...task, notes } : task;
+        });
+      }
       for (const operation of operations) {
         this.applyPendingOperation(operation);
       }
@@ -742,7 +752,11 @@ async function sendNextTaskOperation(planner: ReturnType<typeof usePlannerStore>
     return { operationId: operation.operationId };
   }
   // A snapshot fetched before this acknowledgement may not contain the note we are about to dequeue.
-  if (typeof operation.body.notes === "string") planner.taskNotesVersion++;
+  if (typeof operation.body.notes === "string") {
+    planner.taskNotesVersion++;
+    planner.acknowledgedTaskNotes.set(id, operation.body.notes);
+    updateCachedTaskNotes(id, operation.body.notes);
+  }
   await removePendingOperation(operation.operationId);
   return { operationId: operation.operationId, response };
 }
