@@ -10,7 +10,7 @@ import { addDays, type Attachment, type Recurrence, type RecurrenceEnd, type Tas
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { File, FileArchive, FileAudio, FileCode, FileImage, FileSpreadsheet, FileText, FileVideo, Globe, Trash2, X } from "lucide-vue-next";
 import { loadAttachmentUrl, openAttachment, uploadAttachment } from "../services/api.js";
-import { usePlannerStore } from "../stores/planner.js";
+import { taskStorageErrorMessage, usePlannerStore } from "../stores/planner.js";
 import TextEditDialog from "./TextEditDialog.vue";
 
 const planner = usePlannerStore();
@@ -26,6 +26,8 @@ const notePendingRemoval = ref(false);
 const customIntervalDays = ref(1);
 const recurrenceEnds = ref<RecurrenceEnd>({ type: "eternity" });
 const taskPendingRemoval = ref(false);
+const removingTask = ref(false);
+const taskRemovalFailed = ref(false);
 const tomorrowSavePending = ref(false);
 const uploadingAttachment = ref(false);
 const attachmentPreviewUrls = ref(new Map<string, string>());
@@ -67,7 +69,10 @@ function closeLinkNote() {
   notePendingRemoval.value = false;
 }
 
-watch(taskId, closeLinkNote);
+watch(taskId, () => {
+  closeLinkNote();
+  taskPendingRemoval.value = false;
+});
 watch(editingLink, (link) => { if (!link) closeLinkNote(); });
 
 function openLinkNote(link: TaskLink) {
@@ -351,11 +356,33 @@ async function confirmItemRemoval() {
 }
 
 async function confirmRemove() {
-  if (!task.value) return;
-  clearNotesDraft();
-  await planner.deleteTask(task.value.id);
-  taskPendingRemoval.value = false;
-  planner.selectedTaskId = null;
+  const id = taskId.value;
+  if (!id || removingTask.value) return;
+  removingTask.value = true;
+  taskRemovalFailed.value = false;
+  // Pause the draft so autosave cannot queue a write behind the deletion.
+  const draft = notesDraft?.taskId === id ? notesDraft : undefined;
+  if (draft) clearNotesDraft();
+  let deleted = false;
+  try {
+    deleted = await planner.deleteTask(id);
+    if (taskId.value !== id) return;
+    if (!deleted) {
+      taskRemovalFailed.value = true;
+      return;
+    }
+    taskPendingRemoval.value = false;
+    planner.selectedTaskId = null;
+  } finally {
+    removingTask.value = false;
+    if (!deleted && draft) {
+      if (taskId.value === id) {
+        if (!notesDraft) updateNotes(draft.text);
+      } else {
+        void planner.updateTask(id, { notes: draft.text }, shouldQueueNotesImmediately(id));
+      }
+    }
+  }
 }
 
 function openSubtaskDialog() {
@@ -486,7 +513,7 @@ function openSubtaskDialog() {
           </Button>
         </li>
       </ul>
-      <Button class="detail-delete-button" label="Delete task" severity="danger" @click="taskPendingRemoval = true" />
+      <Button class="detail-delete-button" label="Delete task" severity="danger" @click="taskRemovalFailed = false; taskPendingRemoval = true" />
     </div>
     <TextEditDialog v-model="editedLinkNote" :visible="editingLink !== null" header="Note about this link" placeholder="Note" :can-update="editingLink !== null" :can-delete="Boolean(editingLink?.note)" @update:visible="!$event && closeLinkNote()" @update="saveLinkNote()" @delete="notePendingRemoval = true" />
     <Dialog :visible="notePendingRemoval" modal header="Delete note" :style="{ width: 'min(420px, 92vw)' }" @update:visible="notePendingRemoval = $event">
@@ -509,11 +536,12 @@ function openSubtaskDialog() {
         <Button label="Confirm" severity="danger" @click="confirmItemRemoval" />
       </div>
     </Dialog>
-    <Dialog :visible="taskPendingRemoval" modal header="Delete task" :style="{ width: 'min(420px, 92vw)' }" @update:visible="taskPendingRemoval = $event">
+    <Dialog :visible="taskPendingRemoval" modal header="Delete task" :style="{ width: 'min(420px, 92vw)' }" :closable="!removingTask" :close-on-escape="!removingTask" @update:visible="taskPendingRemoval = $event">
       <p class="delete-task-message" v-if="task.title.trim()">This task will be deleted: &ldquo;{{ task.title }}&rdquo;.</p>
       <p class="delete-task-message" v-else>This task will be deleted.</p>
+      <p v-if="taskRemovalFailed" role="alert">{{ taskStorageErrorMessage }}</p>
       <div class="dialog-actions">
-        <Button label="Confirm" severity="danger" @click="confirmRemove" />
+        <Button label="Confirm" severity="danger" :disabled="removingTask" @click="confirmRemove" />
       </div>
     </Dialog>
   </aside>

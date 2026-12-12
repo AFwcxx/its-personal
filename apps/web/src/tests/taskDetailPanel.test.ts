@@ -370,10 +370,11 @@ describe("TaskDetailPanel recurrence", () => {
     expect((wrapper.findAll("textarea")[1]!.element as HTMLTextAreaElement).value).toBe("Keep words");
   });
 
-  it("asks for confirmation before deleting the selected task", async () => {
+  it("keeps the confirmation, selected task, and note draft after a rejected delete", async () => {
     const planner = usePlannerStore();
     planner.tasks = [baseTask];
     planner.selectedTaskId = baseTask.id;
+    vi.spyOn(planner, "deleteTask").mockResolvedValueOnce(false);
 
     const wrapper = mount(TaskDetailPanel, {
       global: {
@@ -384,11 +385,12 @@ describe("TaskDetailPanel recurrence", () => {
           InputText: { props: ["modelValue"], template: "<input :value='modelValue' />" },
           MultiSelect: { props: ["modelValue"], template: "<div />" },
           Select: { name: "Select", inheritAttrs: false, props: ["modelValue"], emits: ["update:modelValue"], template: "<div />" },
-          Textarea: { props: ["modelValue"], template: "<textarea :value='modelValue' />" }
+          Textarea: { props: ["modelValue"], emits: ["update:modelValue"], template: "<textarea :value='modelValue' @input='$emit(\"update:modelValue\", $event.target.value)' />" }
         }
       }
     });
 
+    await wrapper.get("textarea.notes-textarea").setValue("Recover this draft");
     const deleteButton = wrapper.findAll("button").find((button) => button.text() === "Delete task");
     expect(deleteButton).toBeTruthy();
 
@@ -402,7 +404,17 @@ describe("TaskDetailPanel recurrence", () => {
 
     await confirmButton!.trigger("click");
     await flushPromises();
+    expect(plannerApi.deleteTask).not.toHaveBeenCalled();
+    expect(planner.selectedTaskId).toBe(baseTask.id);
+    expect(planner.tasks[0]?.deletedAt).toBeNull();
+    expect(wrapper.get("section [role='alert']").text()).toContain("Could not save the task on this device");
+    window.dispatchEvent(new Event("offline"));
+    await flushPromises();
+    expect(plannerApi.updateTask).toHaveBeenCalledWith(baseTask.id, { notes: "Recover this draft" });
 
+    await confirmButton!.trigger("click");
+    await flushPromises();
+    expect(plannerApi.deleteTask).toHaveBeenCalledTimes(1);
     expect(plannerApi.deleteTask).toHaveBeenCalledWith(baseTask.id);
     expect(planner.selectedTaskId).toBeNull();
   });

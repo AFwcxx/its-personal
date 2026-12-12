@@ -187,7 +187,7 @@ describe("planner store subtask ordering", () => {
 
     const completed = await planner.completeTask("parent");
 
-    expect(completed).toBe(false);
+    expect(completed).toBe("blocked");
     expect(planner.tasks[0]?.completedAt).toBeNull();
     expect(plannerApi.completeTask).not.toHaveBeenCalled();
   });
@@ -473,6 +473,7 @@ describe("planner store offline write responsiveness", () => {
     vi.clearAllMocks();
     vi.restoreAllMocks();
     vi.useFakeTimers();
+    sessionStorage.clear();
     await clearPendingOperations();
     Object.defineProperty(window.navigator, "userAgent", { value: "Chrome", configurable: true });
     Object.defineProperty(window.navigator, "onLine", { value: true, configurable: true });
@@ -486,6 +487,88 @@ describe("planner store offline write responsiveness", () => {
     vi.useRealTimers();
   });
 
+  it.each(["create", "complete", "delete"] as const)("does not finalize a rejected %s and accepts an offline retry", async (action) => {
+    const planner = usePlannerStore();
+    const original = task({ id: "existing" });
+    const child = subtask({ taskId: original.id, completedAt: original.createdAt });
+    planner.tasks = [original];
+    planner.subtasks = [child];
+    const send = vi.fn();
+    vi.stubGlobal("fetch", send);
+    vi.spyOn(offline, "enqueuePendingOperation").mockRejectedValueOnce(new Error("Storage rejected"));
+    const run = () => action === "create" ? planner.createTask("New task", "2026-05-25", null, ["tag-1"])
+      : action === "complete" ? planner.completeTask(original.id) : planner.deleteTask(original.id);
+
+    const rejected = await run();
+    expect(planner.tasks).toEqual([original]);
+    expect(planner.subtasks).toEqual([child]);
+    expect(rejected).toBe(action === "create" ? null : action === "complete" ? "storage-error" : false);
+    expect(planner.taskWriteError).toMatchObject({ action });
+    expect(planner.savedOfflineDialogVisible).toBe(false);
+    expect(await pendingOperations()).toEqual([]);
+    expect(send).not.toHaveBeenCalled();
+
+    Object.defineProperty(window.navigator, "onLine", { value: false, configurable: true });
+    const result = await run();
+    const operations = await pendingOperations();
+    expect(operations).toHaveLength(1);
+    if (action === "create") {
+      const created = planner.tasks.find(({ title }) => title === "New task");
+      expect(created).toMatchObject({ dueDate: "2026-05-25", tagIds: ["tag-1"] });
+      expect(result).toEqual(created);
+      expect(operations[0]).toMatchObject({ method: "POST", path: "/api/planner/tasks", body: { title: "New task" } });
+    } else if (action === "complete") {
+      expect(result).toBe("completed");
+      expect(planner.tasks[0]?.completedAt).toEqual(expect.any(String));
+      expect(operations[0]).toMatchObject({ method: "POST", path: "/api/planner/tasks/existing/complete" });
+    } else {
+      expect(result).toBe(true);
+      expect(planner.tasks[0]?.deletedAt).toEqual(expect.any(String));
+      expect(planner.subtasks[0]?.deletedAt).toEqual(expect.any(String));
+      expect(operations[0]).toMatchObject({ method: "DELETE", path: "/api/planner/tasks/existing" });
+    }
+    expect(planner.taskWriteError).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("preserves a newer edit when completion is rejected", async () => {
+    const planner = usePlannerStore();
+    const original = task({});
+    planner.tasks = [original];
+    Object.defineProperty(window.navigator, "onLine", { value: false, configurable: true });
+    vi.spyOn(offline, "enqueuePendingOperation").mockRejectedValueOnce(new Error("Storage rejected"));
+
+    const completing = planner.completeTask(original.id);
+    const editing = planner.updateTask(original.id, { title: "New title", notes: "New notes" });
+    expect(await completing).toBe("storage-error");
+    await editing;
+    expect(planner.tasks[0]).toMatchObject({ completedAt: null, title: "New title", notes: "New notes" });
+  });
+
+  it("finalizes a deletion acknowledged by the server with no response body", async () => {
+    const planner = usePlannerStore();
+    const original = task({});
+    planner.tasks = [original];
+    const send = vi.fn(async () => new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", send);
+
+    expect(await planner.deleteTask(original.id)).toBe(true);
+    expect(send).toHaveBeenCalledExactlyOnceWith(`/api/planner/tasks/${original.id}`, expect.objectContaining({ method: "DELETE" }));
+    expect(planner.tasks[0]?.deletedAt).toEqual(expect.any(String));
+    expect(await pendingOperations()).toEqual([]);
+  });
+
+  it("accepts deletion that cancels an unsent create without queuing a delete", async () => {
+    const planner = usePlannerStore();
+    Object.defineProperty(window.navigator, "onLine", { value: false, configurable: true });
+    const created = await planner.createTask("Temporary task");
+    if (!created) throw new Error("Expected task to be queued");
+    expect(await pendingOperations()).toHaveLength(1);
+    expect(await planner.deleteTask(created.id)).toBe(true);
+    expect(planner.tasks[0]?.deletedAt).toEqual(expect.any(String));
+    expect(await pendingOperations()).toEqual([]);
+  });
+
   it("does not block task creation when the immediate offline write never settles", async () => {
     vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>(() => undefined)));
     const planner = usePlannerStore();
@@ -494,7 +577,7 @@ describe("planner store offline write responsiveness", () => {
     await vi.advanceTimersByTimeAsync(1500);
     const task = await create;
 
-    expect(task.title).toBe("Offline task");
+    expect(task?.title).toBe("Offline task");
     expect(planner.tasks.map((candidate) => candidate.title)).toEqual(["Offline task"]);
     expect(planner.savedOfflineDialogVisible).toBe(true);
     const operations = await pendingOperations();
@@ -506,6 +589,7 @@ describe("planner store offline write responsiveness", () => {
     const planner = usePlannerStore();
     Object.defineProperty(window.navigator, "onLine", { value: false, configurable: true });
     const parent = await planner.createTask("New parent");
+    if (!parent) throw new Error("Expected parent to be queued");
     const child = await planner.createSubtask(parent.id, "Dependent subtask");
     const unrelated = await planner.createSubtask("existing-task", "Independent subtask");
     const queued = await pendingOperations();
@@ -551,6 +635,7 @@ describe("planner store offline write responsiveness", () => {
     const creating = planner.createTask("New parent");
     await vi.advanceTimersByTimeAsync(1500);
     const parent = await creating;
+    if (!parent) throw new Error("Expected parent to be queued");
 
     const child = await planner.createSubtask(parent.id, "New subtask");
     await planner.updateSubtask(child.id, { title: "Renamed subtask" });
@@ -809,6 +894,7 @@ describe("planner store offline write responsiveness", () => {
     const planner = usePlannerStore();
 
     const task = await planner.createTask("Offline task", "2026-05-25");
+    if (!task) throw new Error("Expected task to be queued");
     await planner.updateTask(task.id, { tagIds: ["tag-1"], notes: "Keep this note" });
 
     const operations = await pendingOperations();

@@ -174,24 +174,33 @@ describe("PlannerView", () => {
     expect(planner.updateTask).not.toHaveBeenCalledWith("other", expect.anything());
   });
 
-  it("creates new tasks with selected tags so tasks can be categorized before opening details", async () => {
+  it("retains the title, due date, and tags so a failed create can be retried", async () => {
     const planner = usePlannerStore();
     planner.tags = [personalTag];
     planner.refresh = vi.fn();
-    planner.createTask = vi.fn(async (title: string, dueDate?: string, parentId: string | null = null, tagIds: string[] = []) => {
+    planner.createTask = vi.fn<typeof planner.createTask>(async (title, dueDate, parentId = null, tagIds = []) => {
       const task = { ...baseTask, id: "created", title, dueDate: dueDate ?? "2026-05-21", parentId, tagIds };
       planner.tasks.push(task);
       return task;
-    });
+    }).mockResolvedValueOnce(null);
 
     const wrapper = mountPlanner();
     await wrapper.find("[aria-label='Toggle add task form']").trigger("click");
     await wrapper.find("input[placeholder='New task']").setValue("Tagged task");
     await wrapper.find("select").setValue(["tag-personal"]);
-    await wrapper.findAll("button").find((button) => button.text() === "Add")?.trigger("click");
+    const add = wrapper.findAll("button").find((button) => button.text() === "Add")!;
+    await add.trigger("click");
+    expect(wrapper.get<HTMLInputElement>("input[placeholder='New task']").element.value).toBe("Tagged task");
+    expect(wrapper.get<HTMLInputElement>("input[type='date']").element.value).toBe("2026-05-21");
+    expect(wrapper.get<HTMLSelectElement>("select").element.value).toBe("tag-personal");
+    expect(planner.tasks).toHaveLength(0);
 
-    expect(planner.createTask).toHaveBeenCalledWith("Tagged task", "2026-05-21", null, ["tag-personal"]);
-    expect((wrapper.find("select").element as HTMLSelectElement).selectedOptions).toHaveLength(0);
+    await add.trigger("click");
+    expect(planner.createTask).toHaveBeenCalledTimes(2);
+    expect(planner.createTask).toHaveBeenLastCalledWith("Tagged task", "2026-05-21", null, ["tag-personal"]);
+    expect(planner.tasks).toHaveLength(1);
+    expect(wrapper.get<HTMLInputElement>("input[placeholder='New task']").element.value).toBe("");
+    expect(wrapper.get<HTMLSelectElement>("select").element.selectedOptions).toHaveLength(0);
   });
 
   it("rolls the default add-task date forward without overwriting a custom date", async () => {

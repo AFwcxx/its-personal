@@ -30,9 +30,14 @@ async function createTask() {
   if (submitting.value || !newTitle.value.trim() || !props.dueDate) return;
   submitting.value = true;
   try {
-    await planner.createTask(newTitle.value.trim(), props.dueDate, null, newTagIds.value);
-    newTitle.value = "";
-    newTagIds.value = [];
+    const title = newTitle.value;
+    const tagIds = newTagIds.value;
+    const dueDate = props.dueDate;
+    const created = await planner.createTask(title.trim(), dueDate, null, [...tagIds]);
+    if (created && newTitle.value === title && newTagIds.value === tagIds && props.dueDate === dueDate) {
+      newTitle.value = "";
+      newTagIds.value = [];
+    }
   } finally {
     submitting.value = false;
   }

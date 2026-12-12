@@ -24,8 +24,8 @@ async function toggleCompleted() {
     await planner.updateTask(props.task.id, { completedAt: null });
     return;
   }
-  const completed = await planner.completeTask(props.task.id);
-  if (!completed) incompleteSubtasksDialogVisible.value = true;
+  const result = await planner.completeTask(props.task.id);
+  if (result === "blocked") incompleteSubtasksDialogVisible.value = true;
 }
 
 async function toggleSubtasksCollapsed() {

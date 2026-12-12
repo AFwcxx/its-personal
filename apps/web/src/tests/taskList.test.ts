@@ -236,10 +236,11 @@ describe("TaskList", () => {
     expect(planner.updateTask).toHaveBeenCalledWith("overdue", { dueDate: "2026-05-21" });
   });
 
-  it("shows a dialog instead of completing a task with an open subtask", async () => {
+  it.each(["blocked", "storage-error"] as const)("only shows the open-subtasks dialog for a blocked completion (%s)", async (outcome) => {
     const planner = usePlannerStore();
     planner.tasks = [task({ id: "parent", title: "Parent" })];
-    planner.subtasks = [subtask({ id: "open-subtask", taskId: "parent" })];
+    if (outcome === "blocked") planner.subtasks = [subtask({ id: "open-subtask", taskId: "parent" })];
+    else vi.spyOn(planner, "completeTask").mockResolvedValueOnce("storage-error");
 
     const wrapper = mount(TaskRow, {
       props: { task: planner.tasks[0]! },
@@ -256,6 +257,14 @@ describe("TaskList", () => {
 
     expect(planner.tasks[0]?.completedAt).toBeNull();
     expect(plannerApi.completeTask).not.toHaveBeenCalled();
-    expect(wrapper.text()).toContain("This task cannot be completed until every subtask is complete.");
+    const message = "This task cannot be completed until every subtask is complete.";
+    if (outcome === "blocked") {
+      expect(wrapper.text()).toContain(message);
+    } else {
+      expect(wrapper.text()).not.toContain(message);
+      await wrapper.get("button[aria-label='Complete']").trigger("click");
+      await flushPromises();
+      expect(planner.tasks[0]?.completedAt).toEqual(expect.any(String));
+    }
   });
 });
