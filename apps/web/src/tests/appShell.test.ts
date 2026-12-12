@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { nextTick } from "vue";
 import type { Task } from "@its-personal/shared";
 import AppShell from "../components/AppShell.vue";
+import { loadPlannerChangeVersion, loadSnapshot } from "../services/api.js";
 import * as offline from "../services/offline.js";
 import { usePlannerStore } from "../stores/planner.js";
 import { useSessionStore } from "../stores/session.js";
@@ -27,7 +28,8 @@ vi.mock("vue-router", () => ({
 }));
 
 vi.mock("../services/api.js", () => ({
-  loadSnapshot: vi.fn(async () => ({ tasks: [], tags: [], links: [], attachments: [] })),
+  loadPlannerChangeVersion: vi.fn(async () => 1),
+  loadSnapshot: vi.fn(async () => ({ tasks: [], subtasks: [], tags: [], links: [], attachments: [] })),
   cachedSnapshot: vi.fn(() => null),
   plannerApi: {}
 }));
@@ -55,6 +57,26 @@ const noteEditorStubs = {
   Button: { props: ["label"], emits: ["click"], template: "<button type='button' @click='$emit(\"click\")'>{{ label }}<slot /></button>" },
   Dialog: true, FileUpload: true, InputText: true, MultiSelect: true, Select: true,
   Textarea: { props: ["modelValue"], template: "<textarea :value='modelValue' @input='$emit(\"update:modelValue\", $event.target.value)' />" }
+};
+
+const syncStubs = {
+  Button: { props: ["label"], template: "<button>{{ label }}</button>" },
+  Dialog: { props: ["visible"], template: "<section v-if='visible'><slot /></section>" },
+  SubtaskCreateDialog: true,
+  TaskDetailPanel: true
+};
+
+const rejectedOperation: offline.PendingOperation = {
+  operationId: "rejected",
+  entityType: "task",
+  entityId: "task",
+  method: "PATCH",
+  path: "/api/planner/tasks/task",
+  body: { operationId: "rejected", title: "Local edit" },
+  state: "failed",
+  retryable: false,
+  createdAt: "2026-05-21T00:00:00.000Z",
+  updatedAt: "2026-05-21T00:00:00.000Z"
 };
 
 enableAutoUnmount(afterEach);
@@ -281,6 +303,78 @@ describe("AppShell", () => {
     expect(planner.refreshIfChanged).toHaveBeenCalledTimes(13);
     expect(planner.refresh).toHaveBeenCalledTimes(2);
     expect(planner.refreshCurrentDate).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves rejected edits for manual recovery without polling full snapshots until the server changes", async () => {
+    const planner = usePlannerStore();
+    planner.changeVersion = 1;
+    const session = useSessionStore();
+    session.token = "token";
+    session.lastActivityAt = Date.now();
+    useSettingsStore().loadState = "loaded";
+
+    await offline.savePendingOperation(rejectedOperation);
+    try {
+      const wrapper = mount(AppShell, { global: { stubs: syncStubs } });
+      await vi.advanceTimersByTimeAsync(180_000);
+
+      expect(loadPlannerChangeVersion).toHaveBeenCalledTimes(36);
+      expect(loadSnapshot).not.toHaveBeenCalled();
+      expect(wrapper.get(".sync-status").text()).toBe("1 sync failed");
+      await wrapper.get(".sync-status").trigger("click");
+      expect(wrapper.text()).toContain("Discard failed changes");
+      expect(wrapper.text()).not.toContain("Retry now");
+
+      const remoteSnapshot = { tasks: [task({ id: "remote" })], subtasks: [], tags: [], links: [], attachments: [], changeVersion: 2 };
+      vi.mocked(loadPlannerChangeVersion).mockResolvedValueOnce(2).mockResolvedValueOnce(2);
+      vi.mocked(loadSnapshot).mockResolvedValueOnce(remoteSnapshot);
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(loadSnapshot).toHaveBeenCalledTimes(1);
+      expect(planner.changeVersion).toBe(2);
+      expect(planner.tasks.some(({ id }) => id === "remote")).toBe(true);
+      expect(await offline.pendingOperations()).toEqual([rejectedOperation]);
+      expect(wrapper.get(".sync-status").text()).toBe("1 sync failed");
+    } finally {
+      await offline.removePendingOperation(rejectedOperation.operationId);
+    }
+  });
+
+  it.each([
+    { state: "pending", retryable: true },
+    { state: "failed", retryable: true }
+  ] as const)("retries $state work added to a rejected-only queue and stops when it is gone", async ({ state, retryable }) => {
+    const planner = usePlannerStore();
+    planner.applyPendingStatus([rejectedOperation]);
+    planner.refreshPendingStatus = vi.fn(async () => {});
+    planner.refreshIfChanged = vi.fn(async () => {});
+    planner.refresh = vi.fn(async () => {});
+    const session = useSessionStore();
+    session.token = "token";
+    session.lastActivityAt = Date.now();
+    useSettingsStore().loadState = "loaded";
+    const wrapper = mount(AppShell, { global: { stubs: syncStubs } });
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(planner.refresh).not.toHaveBeenCalled();
+
+    const eligibleOperation = { ...rejectedOperation, operationId: "eligible", entityId: "eligible-task", state, retryable };
+    planner.applyPendingStatus([rejectedOperation, eligibleOperation]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(planner.refresh).toHaveBeenCalledTimes(1);
+    await wrapper.get(".sync-status").trigger("click");
+    expect(wrapper.text()).toContain("Retry now");
+
+    planner.applyPendingStatus([rejectedOperation]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    planner.applyPendingStatus([]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(planner.refresh).toHaveBeenCalledTimes(1);
+
+    planner.applyPendingStatus([eligibleOperation]);
+    session.token = null;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(planner.refresh).toHaveBeenCalledTimes(1);
   });
 
   it("uses one configured order for desktop and mobile navigation", async () => {

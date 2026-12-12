@@ -22,6 +22,9 @@ const syncStatusLabel = computed(() => {
   if (planner.status === "offline") return "Offline";
   return "";
 });
+const hasRetryableSyncWork = computed(() =>
+  planner.retryableFailedSyncCount > 0 || planner.pendingCount > planner.failedSyncCount
+);
 const detailLeaving = ref(false);
 const hardRefreshInProgress = ref(false);
 const mobileNavVisible = ref(false);
@@ -42,7 +45,7 @@ onMounted(() => {
   void planner.refreshPendingStatus();
   window.addEventListener("online", refreshOnReconnect);
   pendingSyncTimer = window.setInterval(() => {
-    if (planner.pendingCount > 0 && session.isUnlocked) void planner.refresh();
+    if (hasRetryableSyncWork.value && session.isUnlocked) void planner.refresh();
   }, 60_000);
   changeCheckTimer = window.setInterval(() => {
     if (session.isUnlocked) void planner.refreshIfChanged().catch(() => undefined);
@@ -214,7 +217,7 @@ function closeTaskDetail() {
       </p>
       <div class="dialog-actions">
         <Button
-          v-if="planner.retryableFailedSyncCount > 0 || planner.pendingCount > planner.failedSyncCount"
+          v-if="hasRetryableSyncWork"
           label="Retry now"
           icon="pi pi-sync"
           @click="retryFailedSync"
