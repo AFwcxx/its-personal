@@ -66,6 +66,9 @@ export const usePlannerStore = defineStore("planner", {
     },
     async refresh() {
       this.status = "loading";
+      const fallbackNotesVersion = this.taskNotesVersion;
+      // The cache predates sync, but a cold load has no in-memory tasks to preserve.
+      const isFallbackCurrent = () => this.tasks.length === 0 || fallbackNotesVersion === this.taskNotesVersion;
       try {
         await this.syncPending();
         const notesVersion = this.taskNotesVersion;
@@ -75,10 +78,10 @@ export const usePlannerStore = defineStore("planner", {
       } catch (error) {
         const cached = cachedSnapshot();
         if (cached) {
-          await this.applyPendingProjection(cached);
+          await this.applyPendingProjection(cached, isFallbackCurrent);
           this.status = "offline";
         } else {
-          await this.applyPendingProjection({ tasks: [], subtasks: [], tags: [], links: [], attachments: [], today: this.currentDate });
+          await this.applyPendingProjection({ tasks: [], subtasks: [], tags: [], links: [], attachments: [], today: this.currentDate }, isFallbackCurrent);
           if (this.pendingCount > 0) {
             this.status = "offline";
           } else {

@@ -666,6 +666,93 @@ describe("planner store offline write responsiveness", () => {
     expect(planner.tasks[0]?.notes).toBe("New note");
   });
 
+  it.each([
+    { fallback: "cached", status: "offline" },
+    { fallback: "empty", status: "error" }
+  ])("keeps an acknowledged note when refresh fails with a $fallback fallback", async ({ fallback, status }) => {
+    const planner = usePlannerStore();
+    const original = task({ notes: "Old note" });
+    const updated = { ...original, notes: "New note" };
+    planner.tasks = [original];
+    vi.mocked(cachedSnapshot).mockReturnValueOnce(fallback === "cached"
+      ? { tasks: [original], subtasks: [], tags: [], links: [], attachments: [] }
+      : null);
+    let rejectSnapshot!: (error: Error) => void;
+    vi.mocked(loadSnapshot).mockImplementationOnce(() => new Promise((_, reject) => { rejectSnapshot = reject; }));
+    const send = vi.fn(async () => new Response(JSON.stringify(updated)));
+    vi.stubGlobal("fetch", send);
+
+    const refresh = planner.refresh();
+    await vi.advanceTimersByTimeAsync(0);
+    await planner.updateTask(original.id, { notes: updated.notes });
+    expect(await pendingOperations()).toEqual([]);
+    rejectSnapshot(new TypeError("offline"));
+    await refresh;
+
+    expect(planner.tasks).toMatchObject([{ id: original.id, notes: updated.notes }]);
+    expect(await pendingOperations()).toEqual([]);
+    expect(planner.pendingCount).toBe(0);
+    expect(planner.status).toBe(status);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["already loaded", "initial load"])("handles an acknowledgement during sync before a failed refresh (%s)", async (state) => {
+    const planner = usePlannerStore();
+    const original = task({ notes: "Old note" });
+    const updated = { ...original, notes: "New note" };
+    if (state === "already loaded") planner.tasks = [updated];
+    vi.mocked(cachedSnapshot).mockReturnValueOnce({ tasks: [original], subtasks: [], tags: [], links: [], attachments: [] });
+    vi.mocked(loadSnapshot).mockRejectedValueOnce(new TypeError("offline"));
+    const send = vi.fn(async () => new Response(JSON.stringify(updated)));
+    vi.stubGlobal("fetch", send);
+    const now = new Date().toISOString();
+    await savePendingOperation({
+      operationId: "note-edit", entityType: "task", entityId: original.id, method: "PATCH",
+      path: `/api/planner/tasks/${original.id}`, body: { notes: updated.notes, operationId: "note-edit" },
+      state: "pending", retryable: true, createdAt: now, updatedAt: now
+    });
+
+    await planner.refresh();
+
+    // A cold load still needs the cache when there are no in-memory tasks to preserve.
+    expect(planner.tasks).toMatchObject([state === "already loaded" ? { id: original.id, notes: updated.notes } : { id: original.id }]);
+    expect(await pendingOperations()).toEqual([]);
+    expect(planner.pendingCount).toBe(0);
+    expect(planner.status).toBe("offline");
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not restore cached notes if a note is acknowledged while fallback reads the outbox", async () => {
+    const planner = usePlannerStore();
+    const original = task({ notes: "Old note" });
+    const updated = { ...original, notes: "New note" };
+    planner.tasks = [original];
+    vi.mocked(cachedSnapshot).mockReturnValueOnce({ tasks: [original], subtasks: [], tags: [], links: [], attachments: [] });
+    vi.mocked(loadSnapshot).mockImplementationOnce(async () => {
+      // Pause only the fallback read, not the reads needed to acknowledge the edit.
+      vi.spyOn(offline, "pendingOperations").mockImplementationOnce(() => new Promise((resolve) => {
+        finishFallbackRead = () => resolve([]);
+      }));
+      throw new TypeError("offline");
+    });
+    let finishFallbackRead!: () => void;
+    const send = vi.fn(async () => new Response(JSON.stringify(updated)));
+    vi.stubGlobal("fetch", send);
+
+    const refresh = planner.refresh();
+    await vi.advanceTimersByTimeAsync(0);
+    await planner.updateTask(original.id, { notes: updated.notes });
+    expect(await pendingOperations()).toEqual([]);
+    finishFallbackRead();
+    await refresh;
+
+    expect(planner.tasks).toMatchObject([{ id: original.id, notes: updated.notes }]);
+    expect(await pendingOperations()).toEqual([]);
+    expect(planner.pendingCount).toBe(0);
+    expect(planner.status).toBe("offline");
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   it("does not flash pending state for a successful online subtask toggle", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(subtask({ id: "subtask", completedAt: "2026-05-25T00:00:00.000Z" })), {
       status: 200,
