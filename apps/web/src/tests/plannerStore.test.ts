@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Subtask, Task } from "@its-personal/shared";
 import { cachedSnapshot, loadPlannerChangeVersion, loadSnapshot, plannerApi } from "../services/api.js";
 import { clearPendingOperations, pendingOperations, savePendingOperation, saveCompactedPendingOperation } from "../services/offline.js";
+import * as offline from "../services/offline.js";
 import { usePlannerStore } from "../stores/planner.js";
 import { useSessionStore } from "../stores/session.js";
 
@@ -499,6 +500,122 @@ describe("planner store offline write responsiveness", () => {
     const operations = await pendingOperations();
     expect(operations).toHaveLength(1);
     expect(operations[0]).toMatchObject({ state: "pending", retryable: true });
+  });
+
+  it.each(["timeout", "server error", "network error"])("holds only the dependent subtask after a parent %s", async (failure) => {
+    const planner = usePlannerStore();
+    Object.defineProperty(window.navigator, "onLine", { value: false, configurable: true });
+    const parent = await planner.createTask("New parent");
+    const child = await planner.createSubtask(parent.id, "Dependent subtask");
+    const unrelated = await planner.createSubtask("existing-task", "Independent subtask");
+    const queued = await pendingOperations();
+    Object.defineProperty(window.navigator, "onLine", { value: true, configurable: true });
+
+    const requests: Record<string, unknown>[] = [];
+    let acknowledgeParent = false;
+    vi.stubGlobal("fetch", vi.fn(async (_path, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      requests.push(body);
+      if (body.id === parent.id && !acknowledgeParent) {
+        if (failure === "timeout") return await new Promise<Response>(() => undefined);
+        if (failure === "server error") return new Response(null, { status: 503 });
+        throw new TypeError("Simulated network failure");
+      }
+      if (body.taskId === parent.id && !acknowledgeParent) return new Response(null, { status: 404 });
+      return new Response(null, { status: 201 });
+    }));
+
+    const sync = planner.syncPending();
+    await vi.advanceTimersByTimeAsync(1500);
+    await sync;
+    expect(requests.map(({ id }) => id)).toEqual([parent.id, unrelated.id]);
+    expect(await pendingOperations()).toEqual(queued.filter(({ entityId }) => entityId !== unrelated.id).map((operation) =>
+      operation.entityId === parent.id ? { ...operation, sent: true } : operation));
+
+    acknowledgeParent = true;
+    await planner.syncPending();
+    expect(requests.map(({ id }) => id)).toEqual([parent.id, unrelated.id, parent.id, child.id]);
+    expect(requests[2]).toEqual(requests[0]);
+    expect(requests[3]).toEqual(queued.find(({ entityId }) => entityId === child.id)?.body);
+    expect(await pendingOperations()).toEqual([]);
+    expect(planner.pendingCount).toBe(0);
+    expect(planner.failedSyncCount).toBe(0);
+  });
+
+  it("keeps an online subtask and its edits queued while its parent create is unconfirmed", async () => {
+    const planner = usePlannerStore();
+    const fetch = vi.fn(async (path: string) => path === "/api/planner/tasks"
+      ? await new Promise<Response>(() => undefined)
+      : new Response(null, { status: 404 }));
+    vi.stubGlobal("fetch", fetch);
+    const creating = planner.createTask("New parent");
+    await vi.advanceTimersByTimeAsync(1500);
+    const parent = await creating;
+
+    const child = await planner.createSubtask(parent.id, "New subtask");
+    await planner.updateSubtask(child.id, { title: "Renamed subtask" });
+
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect((await pendingOperations()).find(({ entityId }) => entityId === child.id)).toMatchObject({
+      method: "POST", state: "pending", retryable: true, body: { taskId: parent.id, title: "Renamed subtask" }
+    });
+  });
+
+  it.each([
+    { saveB: false, saveC: false, accepted: "A", queued: undefined, next: "B" },
+    { saveB: false, saveC: true, accepted: "C", queued: "C", next: "B" },
+    { saveB: true, saveC: false, accepted: "B", queued: "B", next: "A" }
+  ])("keeps only accepted notes when overlapping enqueues: B=$saveB, C=$saveC", async ({ saveB, saveC, accepted, queued, next }) => {
+    Object.defineProperty(window.navigator, "onLine", { value: false, configurable: true });
+    // Use real compaction with the in-memory backend, while exercising the durable success path in the store.
+    vi.spyOn(offline, "hasDurableOutbox").mockReturnValue(true);
+    const enqueue = offline.enqueuePendingOperation;
+    let releaseB!: () => void;
+    const waitForB = new Promise<void>((resolve) => { releaseB = resolve; });
+    vi.spyOn(offline, "enqueuePendingOperation").mockImplementation(async (operation) => {
+      if (operation.body.notes === "B") await waitForB;
+      if ((operation.body.notes === "B" && !saveB) || (operation.body.notes === "C" && !saveC)) {
+        throw new Error("Synthetic storage failure");
+      }
+      return await enqueue(operation);
+    });
+    const planner = usePlannerStore();
+    planner.tasks = [task({ notes: "A" })];
+    const first = planner.updateTask("task", { notes: "B" });
+    const second = planner.updateTask("task", { notes: "C" });
+    expect(planner.tasks[0]?.notes).toBe("C");
+    releaseB();
+    await Promise.all([first, second]);
+
+    expect(planner.tasks[0]?.notes).toBe(accepted);
+    expect(Boolean(planner.taskWriteError)).toBe(!saveC);
+    expect((await pendingOperations()).map((operation) => [operation.body.notes, operation.base?.notes]))
+      .toEqual(queued ? [[queued, "A"]] : []);
+
+    vi.mocked(offline.enqueuePendingOperation).mockImplementation(enqueue);
+    await planner.updateTask("task", { notes: next });
+    expect((await pendingOperations()).map((operation) => [operation.body.notes, operation.base?.notes]))
+      .toEqual(next === "A" ? [] : [[next, "A"]]);
+    expect(planner.taskWriteError).toBeNull();
+  });
+
+  it("keeps an outstanding note across cached refresh and rolls back only the note if storage rejects it", async () => {
+    const original = task({ notes: "A" });
+    const planner = usePlannerStore();
+    planner.tasks = [original];
+    let rejectEnqueue!: (reason: Error) => void;
+    const pending = new Promise<never>((_resolve, reject) => { rejectEnqueue = reject; });
+    vi.spyOn(offline, "enqueuePendingOperation").mockReturnValueOnce(pending);
+    vi.mocked(loadSnapshot).mockRejectedValueOnce(new TypeError("offline"));
+    vi.mocked(cachedSnapshot).mockReturnValueOnce({ tasks: [{ ...original, title: "Refreshed title" }], subtasks: [], tags: [], links: [], attachments: [] });
+
+    const save = planner.updateTask(original.id, { notes: "B" });
+    await planner.refresh();
+    expect(planner.tasks[0]).toMatchObject({ notes: "B", title: "Refreshed title" });
+    rejectEnqueue(new Error("Synthetic storage failure"));
+    await save;
+    expect(planner.tasks[0]).toMatchObject({ notes: "A", title: "Refreshed title" });
+    expect(planner.taskWriteError?.taskId).toBe(original.id);
   });
 
   it("queues the newest note behind an uncertain send and replays that original ID first", async () => {

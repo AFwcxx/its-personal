@@ -117,7 +117,9 @@ describe("AppShell", () => {
       const onLine = vi.spyOn(window.navigator, "onLine", "get").mockReturnValue(false);
       window.dispatchEvent(new Event("offline"));
       onLine.mockRestore();
-      expect(planner.writeOperation).toHaveBeenCalledWith(expect.objectContaining({ entityId: "task", body: expect.objectContaining({ notes: "AB" }) }), true);
+      expect(vi.mocked(planner.writeOperation).mock.calls[0]?.slice(0, 2)).toEqual([
+        expect.objectContaining({ entityId: "task", body: expect.objectContaining({ notes: "AB" }) }), true
+      ]);
     } else if (action === "switch") planner.selectedTaskId = "other";
     else await wrapper.get(action).trigger("click");
     await nextTick();

@@ -1,13 +1,17 @@
 import { addDays, normalizeRecurrence, overdueTasks, plannerTasksForDate, scheduledTasksForDate, sortPlannerItems, todayISO, visibleArchiveItems, type Attachment, type PlannerSnapshot, type Subtask, type Tag, type Task, type TaskLink, type Tracker, type TrackerMark } from "@its-personal/shared";
 import { defineStore } from "pinia";
 import { cachedSnapshot, deleteAttachment as deleteAttachmentRequest, loadPlannerChangeVersion, loadSnapshot, plannerApi } from "../services/api.js";
-import { claimTaskOperation, enqueuePendingOperation, generateLocalId, hasDurableOutbox, markPendingOperationFailed, pendingOperations, removeFailedPendingOperations, removePendingOperation, saveCompactedPendingOperation, sendPendingOperation, shouldShowOfflineDialog, type PendingOperation, type PendingState } from "../services/offline.js";
+import { claimTaskOperation, enqueuePendingOperation, generateLocalId, hasDurableOutbox, hasPendingTaskCreate, markPendingOperationFailed, pendingOperations, removeFailedPendingOperations, removePendingOperation, saveCompactedPendingOperation, sendPendingOperation, shouldShowOfflineDialog, type PendingOperation, type PendingState } from "../services/offline.js";
 import { useSessionStore } from "./session.js";
 
 const subtaskReorderDebounceMs = 250;
 const taskNotesSendDelayMs = 500;
 const taskNotesSendTimers = new WeakMap<object, Map<string, ReturnType<typeof setTimeout>>>();
 const taskSendLocks = new Map<string, Promise<unknown>>();
+const taskEnqueues = new WeakMap<object, Map<string, {
+  tail: Promise<unknown>;
+  notes?: { accepted: string | undefined; latestId: string };
+}>>();
 let subtaskReorderRevision = 0;
 const pendingSubtaskReorders = new Map<string, { orderedIds: string[]; revision: number; timer: ReturnType<typeof setTimeout> | null; inFlight: boolean }>();
 
@@ -155,9 +159,15 @@ export const usePlannerStore = defineStore("planner", {
       if (optimistic) this.tasks[index] = optimistic;
       const optimisticEntry = this.tasks[index];
       const operationId = generateLocalId("op");
-      const task = await this.writeOperation<Task>({ operationId, entityType: "task", entityId: id, method: "PATCH", path: `/api/planner/tasks/${id}`, body: { ...patch, operationId }, ...(current && { base: baseForPatch(current, patch) }), state: "pending", retryable: true, createdAt: now, updatedAt: now }, deferSend);
+      const rollbackNotes = typeof patch.notes === "string" ? (accepted: string | undefined) => {
+        const latestIndex = this.tasks.findIndex((candidate) => candidate.id === id);
+        const latest = this.tasks[latestIndex];
+        if (!latest || latest.notes !== patch.notes || accepted === undefined) return;
+        this.tasks[latestIndex] = { ...(latest === optimisticEntry && current ? current : latest), notes: accepted };
+      } : undefined;
+      const task = await this.writeOperation<Task>({ operationId, entityType: "task", entityId: id, method: "PATCH", path: `/api/planner/tasks/${id}`, body: { ...patch, operationId }, ...(current && { base: baseForPatch(current, patch) }), state: "pending", retryable: true, createdAt: now, updatedAt: now }, deferSend, rollbackNotes);
       if (task && optimistic) this.tasks = this.tasks.map((candidate) => candidate.id === id ? reconcileTaskResponse(candidate, optimistic, task, patch) : candidate);
-      if (this.taskWriteError?.operationId === operationId && this.tasks[index] === optimisticEntry && current) this.tasks[index] = current;
+      if (!rollbackNotes && this.taskWriteError?.operationId === operationId && this.tasks[index] === optimisticEntry && current) this.tasks[index] = current;
       return task ?? optimistic;
     },
     async updateSubtask(id: string, patch: Partial<Subtask>) {
@@ -317,10 +327,10 @@ export const usePlannerStore = defineStore("planner", {
       const operationId = generateLocalId("op");
       await this.writeOperation({ operationId, entityType: "tracker-mark", entityId: `tracker-mark:${trackerId}:${date}`, method: "PATCH", path: `/api/planner/trackers/${trackerId}/marks/${date}`, body: { operationId, trackerId, date, completed }, base: { completed: Boolean(existing) }, state: "pending", retryable: true, createdAt: now, updatedAt: now });
     },
-    async writeOperation<T>(operation: PendingOperation, deferSend = false) {
+    async writeOperation<T>(operation: PendingOperation, deferSend = false, rollbackNotes?: (accepted: string | undefined) => void) {
       const isJsdom = typeof navigator !== "undefined" && navigator.userAgent.includes("jsdom");
       if (isJsdom && !hasDurableOutbox()) return await this.writeOperationDirect<T>(operation);
-      if (operation.entityType === "task") return await this.writeTaskOperation<T>(operation, deferSend);
+      if (operation.entityType === "task") return await this.writeTaskOperation<T>(operation, deferSend, rollbackNotes);
       const compacted = await saveCompactedPendingOperation(operation);
       if (!compacted) {
         await this.refreshPendingStatus();
@@ -331,6 +341,10 @@ export const usePlannerStore = defineStore("planner", {
         if (typeof navigator !== "undefined" && navigator.onLine === false) {
           await this.refreshPendingStatus();
           if (shouldShowOfflineDialog()) this.savedOfflineDialogVisible = true;
+          return undefined;
+        }
+        if (await waitsForTaskCreate(compacted)) {
+          await this.refreshPendingStatus();
           return undefined;
         }
         const response = await sendPendingOperationWithTimeout(compacted, session);
@@ -354,22 +368,52 @@ export const usePlannerStore = defineStore("planner", {
         return undefined;
       }
     },
-    async writeTaskOperation<T>(operation: PendingOperation, deferSend: boolean): Promise<T | undefined> {
-      const noteEdit = typeof operation.body.notes === "string";
-      let queued: Awaited<ReturnType<typeof enqueuePendingOperation>>;
-      try {
-        queued = await enqueuePendingOperation(operation);
-      } catch {
-        this.taskWriteError = { taskId: operation.entityId, operationId: operation.operationId, message: "Could not save the task on this device. Keep this page open and try again." };
-        return undefined;
+    async writeTaskOperation<T>(operation: PendingOperation, deferSend: boolean, rollbackNotes?: (accepted: string | undefined) => void): Promise<T | undefined> {
+      const id = operation.entityId;
+      const text = operation.body.notes;
+      const noteEdit = typeof text === "string";
+      const enqueues = taskEnqueues.get(this) ?? new Map();
+      taskEnqueues.set(this, enqueues);
+      const entry = enqueues.get(id) ?? { tail: Promise.resolve() };
+      enqueues.set(id, entry);
+      if (noteEdit) {
+        const base = operation.base?.notes;
+        entry.notes ??= { accepted: typeof base === "string" ? base : undefined, latestId: operation.operationId };
+        entry.notes.latestId = operation.operationId;
       }
-      if (noteEdit && this.taskWriteError?.taskId === operation.entityId) this.taskWriteError = null;
-      if (queued.operation && deferSend && navigator.onLine !== false) this.scheduleTaskNotesSend(operation.entityId);
+      const notes = noteEdit ? entry.notes : undefined;
+      // Order local persistence, not the network sends. Only a successful enqueue can advance the compaction base.
+      const enqueue = entry.tail.then(async () => {
+        if (notes?.accepted !== undefined) operation.base = { ...operation.base, notes: notes.accepted };
+        try {
+          const queued = await enqueuePendingOperation(operation);
+          if (notes && noteEdit) notes.accepted = text;
+          if (notes?.latestId === operation.operationId) {
+            if (queued.operation && !hasDurableOutbox() && (navigator.onLine === false || deferSend)) {
+              this.taskWriteError = { taskId: id, message: "Offline storage is unavailable. Keep this page open and save again when online." };
+            } else if (this.taskWriteError?.taskId === id) {
+              this.taskWriteError = null;
+            }
+          }
+          return queued;
+        } catch {
+          if (!notes || notes.latestId === operation.operationId) {
+            this.taskWriteError = { taskId: id, operationId: operation.operationId, message: "Could not save the task on this device. Keep this page open and try again." };
+            rollbackNotes?.(notes?.accepted);
+          }
+          return undefined;
+        } finally {
+          if (notes?.latestId === operation.operationId) entry.notes = undefined;
+          if (entry.tail === enqueue) enqueues.delete(id);
+        }
+      });
+      entry.tail = enqueue;
+      const queued = await enqueue;
+      if (!queued) return undefined;
+      if (queued.operation && deferSend && navigator.onLine !== false) this.scheduleTaskNotesSend(id);
       if (navigator.onLine === false || deferSend || !queued.operation) {
-        if (queued.statusChanged || !this.pendingEntityStates[operation.entityId]) await this.refreshPendingStatus();
-        if (queued.operation && !hasDurableOutbox() && noteEdit) {
-          this.taskWriteError = { taskId: operation.entityId, message: "Offline storage is unavailable. Keep this page open and save again when online." };
-        } else if (queued.operation && navigator.onLine === false && shouldShowOfflineDialog()) {
+        if (queued.statusChanged || !this.pendingEntityStates[id]) await this.refreshPendingStatus();
+        if (queued.operation && (hasDurableOutbox() || !noteEdit) && navigator.onLine === false && shouldShowOfflineDialog()) {
           this.savedOfflineDialogVisible = true;
         }
         return undefined;
@@ -461,9 +505,20 @@ export const usePlannerStore = defineStore("planner", {
     async applyPendingProjection(snapshot?: PlannerSnapshot, isCurrent: () => boolean = () => true) {
       const operations = await pendingOperations();
       if (!isCurrent()) return;
+      const enqueues = taskEnqueues.get(this);
+      // A refresh can still see the old note while IndexedDB is accepting the edit.
+      const optimisticNotes = enqueues?.size
+        ? new Map(this.tasks.filter(({ id }) => enqueues.get(id)?.notes).map(({ id, notes }) => [id, notes]))
+        : undefined;
       if (snapshot) this.apply(snapshot);
       for (const operation of operations) {
         this.applyPendingOperation(operation);
+      }
+      if (optimisticNotes?.size) {
+        this.tasks = this.tasks.map((task) => {
+          const notes = optimisticNotes.get(task.id);
+          return notes !== undefined && notes !== task.notes ? { ...task, notes } : task;
+        });
       }
       this.applyPendingStatus(operations);
     },
@@ -580,6 +635,7 @@ export const usePlannerStore = defineStore("planner", {
           if (result?.locked) break;
           continue;
         }
+        if (await waitsForTaskCreate(operation)) continue;
         try {
           const session = useSessionStore();
           const response = await sendPendingOperation(operation, session);
@@ -607,6 +663,13 @@ export const usePlannerStore = defineStore("planner", {
     }
   }
 });
+
+async function waitsForTaskCreate(operation: PendingOperation): Promise<boolean> {
+  if (operation.entityType !== "subtask" || operation.method !== "POST" || operation.path !== "/api/planner/subtasks") return false;
+  const taskId = operation.body.taskId;
+  // Read current state in case this pass acknowledged the parent. Defer if storage cannot confirm it.
+  return typeof taskId === "string" && await hasPendingTaskCreate(taskId).catch(() => true);
+}
 
 async function withTaskSendLock<T>(id: string, send: () => Promise<T>): Promise<T> {
   if (navigator.locks) return await navigator.locks.request(`its-personal-task:${id}`, send);

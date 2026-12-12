@@ -88,39 +88,53 @@ for (const createOffline of [false, true]) {
     await expect.poll(cachedNote).toEqual([{ method: createOffline ? "POST" : "PATCH", notes: latest }]);
     expect(writes).toBe(0);
 
+    let persisted = latest;
     if (!createOffline) {
       await dismissOfflineDialog();
-      const rejected = `${latest}uncommitted`;
-      await page.evaluate((text) => {
+      const earlier = `${latest} B`;
+      const newer = `${latest} C`;
+      await editor.evaluate((element, [earlier, newer]) => {
         const put = IDBObjectStore.prototype.put;
+        const remaining = new Set([earlier, newer]);
         IDBObjectStore.prototype.put = function (value, key) {
-          if (this.name === "operations" && value.body?.notes === text) {
-            IDBObjectStore.prototype.put = put;
+          if (this.name === "operations" && remaining.delete(value.body?.notes)) {
+            if (!remaining.size) {
+              IDBObjectStore.prototype.put = put;
+              document.documentElement.dataset.rejectedNoteWrites = "2";
+            }
             throw new DOMException("Synthetic storage failure", "QuotaExceededError");
           }
           return put.call(this, value, key);
         };
-      }, rejected);
-      await editor.fill(rejected);
+        for (const text of [earlier, newer]) {
+          (element as HTMLTextAreaElement).value = text;
+          element.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      }, [earlier, newer] as const);
+      await expect(page.locator("html")).toHaveAttribute("data-rejected-note-writes", "2");
       await expect(page.getByRole("alert")).toContainText("Could not save the task on this device");
-      await expect(editor).toHaveValue(rejected);
+      await expect(editor).toHaveValue(newer);
       await expect.poll(cachedNote).toEqual([{ method: "PATCH", notes: latest }]);
+      await editor.fill(earlier);
+      await expect.poll(cachedNote).toEqual([{ method: "PATCH", notes: earlier }]);
+      await expect(page.getByRole("alert")).toHaveCount(0);
+      persisted = earlier;
     }
 
     await page.reload();
     await page.getByText(title, { exact: true }).click();
-    await expect(editor).toHaveValue(latest);
+    await expect(editor).toHaveValue(persisted);
     expect(writes).toBe(0);
     offline = false;
     await page.evaluate(() => {
       sessionStorage.removeItem("test-offline");
       window.dispatchEvent(new Event("online"));
     });
-    await expect.poll(() => serverTask?.notes).toBe(latest);
+    await expect.poll(() => serverTask?.notes).toBe(persisted);
     await expect.poll(cachedNote).toEqual([]);
     expect(writes).toBe(1);
     await page.reload();
     await page.getByText(title, { exact: true }).click();
-    await expect(editor).toHaveValue(latest);
+    await expect(editor).toHaveValue(persisted);
   });
 }

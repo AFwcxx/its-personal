@@ -108,6 +108,11 @@ async function entityOperations(operation: Pick<PendingOperation, "entityId" | "
   return rows.filter((row) => row.entityType === operation.entityType);
 }
 
+export async function hasPendingTaskCreate(taskId: string): Promise<boolean> {
+  const operations = await entityOperations({ entityType: "task", entityId: taskId });
+  return operations.some((operation) => operation.method === "POST" && operation.path === "/api/planner/tasks");
+}
+
 let memoryTransaction = Promise.resolve();
 
 async function outboxTransaction<T>(run: () => Promise<T>): Promise<T> {

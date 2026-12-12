@@ -166,7 +166,7 @@ function flushNotesDraft() {
 function updateNotes(value: string) {
   notes.value = value;
   clearNotesDraft();
-  if (!task.value || value === task.value.notes) return;
+  if (!task.value || (value === task.value.notes && planner.taskWriteError?.taskId !== task.value.id)) return;
   notesDraft = { taskId: task.value.id, text: value };
   if (shouldQueueNotesImmediately(notesDraft.taskId)) flushNotesDraft();
   else notesSaveTimer = setTimeout(flushNotesDraft, 500);
