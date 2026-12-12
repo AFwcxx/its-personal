@@ -587,6 +587,55 @@ describe("planner store offline write responsiveness", () => {
     expect(operations[0]).toMatchObject({ state: "pending", retryable: true });
   });
 
+  it("shows a retryable task failure until the server acknowledges the original write", async () => {
+    const planner = usePlannerStore();
+    const original = task({});
+    planner.tasks = [original];
+    const send = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", send);
+
+    await planner.updateTask(original.id, { title: "New title" });
+    const operations = await pendingOperations();
+    expect(operations).toHaveLength(1);
+    const [operation] = operations;
+    if (!operation) throw new Error("Expected the original task operation to be queued");
+    expect(operation).toMatchObject({
+      state: "failed", retryable: true, sent: true, body: { title: "New title" }
+    });
+    const request = [`/api/planner/tasks/${original.id}`, expect.objectContaining({
+      method: "PATCH", body: JSON.stringify(operation.body)
+    })];
+    expect(operation.body.operationId).toBe(operation.operationId);
+    expect(send).toHaveBeenCalledExactlyOnceWith(...request);
+    expect(planner.tasks[0]?.title).toBe("New title");
+    expect(planner.pendingCount).toBe(1);
+    expect(planner.failedSyncCount).toBe(1);
+    expect(planner.retryableFailedSyncCount).toBe(1);
+    expect(planner.pendingEntityStates[original.id]).toBe("failed");
+
+    await planner.syncPending();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenNthCalledWith(2, ...request);
+    expect(await pendingOperations()).toEqual([{ ...operation, updatedAt: expect.any(String) }]);
+    expect(planner.pendingCount).toBe(1);
+    expect(planner.failedSyncCount).toBe(1);
+    expect(planner.retryableFailedSyncCount).toBe(1);
+    expect(planner.pendingEntityStates[original.id]).toBe("failed");
+
+    await planner.syncPending();
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(send).toHaveBeenNthCalledWith(3, ...request);
+    expect(await pendingOperations()).toEqual([]);
+    expect(planner.pendingCount).toBe(0);
+    expect(planner.failedSyncCount).toBe(0);
+    expect(planner.retryableFailedSyncCount).toBe(0);
+    expect(planner.pendingEntityStates[original.id]).toBeUndefined();
+    expect(planner.tasks[0]?.title).toBe("New title");
+  });
+
   it.each(["timeout", "server error", "network error"])("holds only the dependent subtask after a parent %s", async (failure) => {
     const planner = usePlannerStore();
     Object.defineProperty(window.navigator, "onLine", { value: false, configurable: true });
@@ -615,8 +664,14 @@ describe("planner store offline write responsiveness", () => {
     await vi.advanceTimersByTimeAsync(1500);
     await sync;
     expect(requests.map(({ id }) => id)).toEqual([parent.id, unrelated.id]);
+    const serverError = failure === "server error";
     expect(await pendingOperations()).toEqual(queued.filter(({ entityId }) => entityId !== unrelated.id).map((operation) =>
-      operation.entityId === parent.id ? { ...operation, sent: true } : operation));
+      operation.entityId === parent.id ? {
+        ...operation, sent: true, ...(serverError && { state: "failed", updatedAt: expect.any(String) })
+      } : operation));
+    expect(planner.failedSyncCount).toBe(serverError ? 1 : 0);
+    expect(planner.retryableFailedSyncCount).toBe(serverError ? 1 : 0);
+    expect(planner.pendingEntityStates[child.id]).toBe("pending");
 
     acknowledgeParent = true;
     await planner.syncPending();

@@ -113,6 +113,28 @@ describe("TaskList", () => {
     expect(otherTask.find(".task-row").classes()).not.toContain("task-row-active");
   });
 
+  it("shows sync failure only on the affected row and clears it after acknowledgement", async () => {
+    const planner = usePlannerStore();
+    const wrapper = mount(TaskList, {
+      props: { tasks: [task({ id: "edited" }), task({ id: "other" })], readonly: true }
+    });
+
+    planner.pendingEntityStates = { edited: "pending" };
+    await wrapper.vm.$nextTick();
+    expect(wrapper.get(".pending-sync-icon").attributes("title")).toBe("Pending sync");
+
+    planner.pendingEntityStates = { edited: "failed" };
+    await wrapper.vm.$nextTick();
+    const [edited, other] = wrapper.findAllComponents(TaskRow);
+    if (!edited || !other) throw new Error("Expected both task rows");
+    expect(edited.get(".pending-sync-icon-error").attributes("title")).toBe("Sync failed");
+    expect(other.find(".pending-sync-icon").exists()).toBe(false);
+
+    planner.pendingEntityStates = {};
+    await wrapper.vm.$nextTick();
+    expect(wrapper.find(".pending-sync-icon").exists()).toBe(false);
+  });
+
   it("marks recurring tasks with the replay icon before the title", () => {
     const recurringTask = mount(TaskRow, {
       props: { task: task({ recurrence: { type: "weekly", ends: { type: "eternity" } } }) },

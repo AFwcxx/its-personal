@@ -367,11 +367,17 @@ describe("AppShell", () => {
     await wrapper.get(".sync-status").trigger("click");
     expect(wrapper.text()).toContain("Retry now");
 
+    planner.applyPendingStatus([eligibleOperation]);
+    await nextTick();
+    expect(wrapper.get(".sync-status").text()).toBe(state === "failed" ? "1 sync failed" : "1 pending");
+    expect(wrapper.get(".sync-status").classes().includes("sync-status-error")).toBe(state === "failed");
+
     planner.applyPendingStatus([rejectedOperation]);
     await vi.advanceTimersByTimeAsync(60_000);
     planner.applyPendingStatus([]);
     await vi.advanceTimersByTimeAsync(60_000);
     expect(planner.refresh).toHaveBeenCalledTimes(1);
+    expect(wrapper.find(".sync-status").exists()).toBe(false);
 
     planner.applyPendingStatus([eligibleOperation]);
     session.token = null;

@@ -753,9 +753,10 @@ async function sendNextTaskOperation(planner: ReturnType<typeof usePlannerStore>
     return { operationId: operation.operationId, locked: true };
   }
   if (!response.ok) {
-    // A server error can leave the outcome unknown. Keep the sent head for an identical retry.
-    if (response.status >= 500) throw new Error("Task write failed");
-    await markPendingOperationFailed(operation.operationId, false);
+    const retryable = response.status >= 500;
+    await markPendingOperationFailed(operation.operationId, retryable);
+    // A server error can leave the outcome unknown. Stop this flush and retry the sent head unchanged later.
+    if (retryable) throw new Error("Task write failed");
     return { operationId: operation.operationId };
   }
   // A snapshot fetched before this acknowledgement may not contain the note we are about to dequeue.
