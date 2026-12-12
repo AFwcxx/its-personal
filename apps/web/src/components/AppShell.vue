@@ -163,7 +163,7 @@ function closeTaskDetail() {
           text
           @click="hardRefresh"
         />
-        <span>v0.0.2</span>
+        <span>v0.0.3</span>
       </div>
     </aside>
     <main class="main">
