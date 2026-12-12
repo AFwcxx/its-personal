@@ -674,6 +674,8 @@ describe("planner store offline write responsiveness", () => {
 
     expect(planner.tasks[0]?.notes).toBe(accepted);
     expect(Boolean(planner.taskWriteError)).toBe(!saveC);
+    if (saveC) expect(planner.taskNoteDrafts.has("task")).toBe(false);
+    else expect(planner.taskNoteDrafts.get("task")).toMatchObject({ text: "C", rejected: true });
     expect((await pendingOperations()).map((operation) => [operation.body.notes, operation.base?.notes]))
       .toEqual(queued ? [[queued, "A"]] : []);
 
@@ -682,6 +684,7 @@ describe("planner store offline write responsiveness", () => {
     expect((await pendingOperations()).map((operation) => [operation.body.notes, operation.base?.notes]))
       .toEqual(next === "A" ? [] : [[next, "A"]]);
     expect(planner.taskWriteError).toBeNull();
+    expect(planner.taskNoteDrafts.has("task")).toBe(false);
   });
 
   it("keeps an outstanding note across cached refresh and rolls back only the note if storage rejects it", async () => {

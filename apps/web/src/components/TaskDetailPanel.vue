@@ -54,6 +54,12 @@ const recurrenceEndOptions = [
 
 const task = computed(() => planner.selectedTask);
 const taskId = computed(() => task.value?.id);
+const taskError = computed(() => {
+  const id = taskId.value;
+  if (!id) return undefined;
+  if (planner.taskWriteError?.taskId === id) return planner.taskWriteError.message;
+  if (planner.taskNoteDrafts.get(id)?.rejected) return taskStorageErrorMessage;
+});
 const taskLinks = computed(() => planner.links
   .filter((link) => link.taskId === taskId.value && !link.deletedAt)
   .map((link) => ({ ...link, preview: linkPreview(link.url) })));
@@ -140,7 +146,11 @@ watch(task, (value) => {
     recurrenceDate.value = nextRecurrenceDate;
     syncedRecurrenceDate = nextRecurrenceDate;
   }
-  if (changedTask || notes.value === nextNotes || (notes.value === syncedNotes && planner.taskWriteError?.taskId !== value?.id)) {
+  const draft = value && planner.taskNoteDrafts.get(value.id);
+  if (changedTask) {
+    notes.value = draft?.text ?? nextNotes;
+    syncedNotes = nextNotes;
+  } else if (notes.value === nextNotes || (notes.value === syncedNotes && !taskError.value)) {
     notes.value = nextNotes;
     syncedNotes = nextNotes;
   }
@@ -171,8 +181,19 @@ function flushNotesDraft() {
 function updateNotes(value: string) {
   notes.value = value;
   clearNotesDraft();
-  if (!task.value || (value === task.value.notes && planner.taskWriteError?.taskId !== task.value.id)) return;
-  notesDraft = { taskId: task.value.id, text: value };
+  const current = task.value;
+  if (!current) return;
+  if (value === current.notes) {
+    const rejected = planner.taskNoteDrafts.get(current.id);
+    if (rejected?.rejected) {
+      syncedNotes = current.notes;
+      planner.taskNoteDrafts.delete(current.id);
+      if (planner.taskWriteError?.operationId === rejected.operationId) planner.taskWriteError = null;
+      return;
+    }
+    if (planner.taskWriteError?.taskId !== current.id) return;
+  }
+  notesDraft = { taskId: current.id, text: value };
   if (shouldQueueNotesImmediately(notesDraft.taskId)) flushNotesDraft();
   else notesSaveTimer = setTimeout(flushNotesDraft, 500);
 }
@@ -201,7 +222,7 @@ async function save() {
     recurrenceDate: current.recurrence.type === "none" ? current.recurrenceDate : recurrenceDate.value || dueDate.value || current.dueDate,
     notes: notes.value
   });
-  if (planner.selectedTaskId === current.id && planner.taskWriteError?.taskId !== current.id) planner.selectedTaskId = null;
+  if (planner.selectedTaskId === current.id && !taskError.value) planner.selectedTaskId = null;
 }
 
 function requestTomorrowSave() {
@@ -403,7 +424,7 @@ function openSubtaskDialog() {
       <label>Title<Textarea v-model="title" rows="2" auto-resize /></label>
       <label>Due date<InputText :model-value="dueDate" type="date" :disabled="task.recurrence.type !== 'none' && recurrenceEnds.type === 'date'" @update:model-value="updateDueDate" /></label>
       <label>Notes<Textarea :model-value="notes" class="notes-textarea" rows="5" @update:model-value="updateNotes" /></label>
-      <p v-if="planner.taskWriteError?.taskId === task.id" role="alert">{{ planner.taskWriteError.message }}</p>
+      <p v-if="taskError" role="alert">{{ taskError }}</p>
       <label>Recurrence
         <Select
           :model-value="task.recurrence.type"

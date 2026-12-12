@@ -40,6 +40,7 @@ export const usePlannerStore = defineStore("planner", {
     retryableFailedSyncCount: 0,
     savedOfflineDialogVisible: false,
     taskWriteError: null as { taskId: string; operationId?: string; action?: TaskAction; message: string } | null,
+    taskNoteDrafts: new Map<string, { text: string; operationId: string; rejected: boolean }>(),
     taskNotesVersion: 0,
     changeVersion: null as number | null
   }),
@@ -262,6 +263,7 @@ export const usePlannerStore = defineStore("planner", {
       const deletedAt = new Date().toISOString();
       this.tasks = this.tasks.map((task) => task.id === id ? { ...task, deletedAt } : task);
       this.subtasks = this.subtasks.map((subtask) => subtask.taskId === id ? { ...subtask, deletedAt } : subtask);
+      this.taskNoteDrafts.delete(id);
       return true;
     },
     async deleteSubtask(id: string) {
@@ -415,6 +417,9 @@ export const usePlannerStore = defineStore("planner", {
         const base = operation.base?.notes;
         entry.notes ??= { accepted: typeof base === "string" ? base : undefined, latestId: operation.operationId };
         entry.notes.latestId = operation.operationId;
+        if (operation.method === "PATCH") {
+          this.taskNoteDrafts.set(id, { text, operationId: operation.operationId, rejected: false });
+        }
       }
       const notes = noteEdit ? entry.notes : undefined;
       // Order local persistence, not the network sends. Only a successful enqueue can advance the compaction base.
@@ -425,6 +430,7 @@ export const usePlannerStore = defineStore("planner", {
           if (priorError && this.taskWriteError === priorError) this.taskWriteError = null;
           if (notes && noteEdit) notes.accepted = text;
           if (notes?.latestId === operation.operationId) {
+            if (this.taskNoteDrafts.get(id)?.operationId === operation.operationId) this.taskNoteDrafts.delete(id);
             if (queued.operation && !hasDurableOutbox() && (navigator.onLine === false || deferSend)) {
               this.taskWriteError = { taskId: id, message: "Offline storage is unavailable. Keep this page open and save again when online." };
             } else if (this.taskWriteError?.taskId === id) {
@@ -435,6 +441,8 @@ export const usePlannerStore = defineStore("planner", {
         } catch {
           if (!notes || notes.latestId === operation.operationId) {
             this.taskWriteError = { taskId: id, operationId: operation.operationId, ...(action && { action }), message: taskStorageErrorMessage };
+            const draft = this.taskNoteDrafts.get(id);
+            if (draft?.operationId === operation.operationId) draft.rejected = true;
             rollbackNotes?.(notes?.accepted);
           }
           return undefined;

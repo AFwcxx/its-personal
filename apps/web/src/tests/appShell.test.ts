@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { nextTick } from "vue";
 import type { Task } from "@its-personal/shared";
 import AppShell from "../components/AppShell.vue";
+import * as offline from "../services/offline.js";
 import { usePlannerStore } from "../stores/planner.js";
 import { useSessionStore } from "../stores/session.js";
 import { useSettingsStore } from "../stores/settings.js";
@@ -50,6 +51,12 @@ const task = (patch: Partial<Task> = {}): Task => ({
   deletedAt: patch.deletedAt ?? null
 });
 
+const noteEditorStubs = {
+  Button: { props: ["label"], emits: ["click"], template: "<button type='button' @click='$emit(\"click\")'>{{ label }}<slot /></button>" },
+  Dialog: true, FileUpload: true, InputText: true, MultiSelect: true, Select: true,
+  Textarea: { props: ["modelValue"], template: "<textarea :value='modelValue' @input='$emit(\"update:modelValue\", $event.target.value)' />" }
+};
+
 enableAutoUnmount(afterEach);
 
 describe("AppShell", () => {
@@ -62,6 +69,7 @@ describe("AppShell", () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.useRealTimers();
   });
 
@@ -98,11 +106,7 @@ describe("AppShell", () => {
     planner.selectedTaskId = "task";
     vi.spyOn(planner, "writeOperation").mockResolvedValue(undefined);
     useSettingsStore().loadState = "loaded";
-    const wrapper = mount(AppShell, { global: { stubs: {
-      Button: { props: ["label"], template: "<button type='button' @click='$emit(\"click\")'>{{ label }}<slot /></button>" },
-      Dialog: true, FileUpload: true, InputText: true, MultiSelect: true, Select: true,
-      Textarea: { props: ["modelValue"], template: "<textarea :value='modelValue' @input='$emit(\"update:modelValue\", $event.target.value)' />" }
-    } } });
+    const wrapper = mount(AppShell, { global: { stubs: noteEditorStubs } });
 
     const notes = () => wrapper.get<HTMLTextAreaElement>("textarea.notes-textarea");
     await notes().setValue("AB");
@@ -130,6 +134,105 @@ describe("AppShell", () => {
     expect(notes().element.value).toBe("AB");
     await vi.advanceTimersByTimeAsync(501);
     expect(planner.writeOperation).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [".detail-close-button", "Line one\n  Line two ", false],
+    [".detail-backdrop", "", false],
+    ["switch", "Recovered text", false],
+    ["switch", "Still pending", true]
+  ])("recovers a rejected note after %s (%j) and retries without retyping", async (action, draft, reopenWhilePending) => {
+    const planner = usePlannerStore();
+    planner.tasks = [task({ notes: "Accepted" }), task({ id: "other", notes: "Other note" })];
+    planner.selectedTaskId = "task";
+    useSettingsStore().loadState = "loaded";
+    vi.spyOn(offline, "hasDurableOutbox").mockReturnValue(true);
+    vi.spyOn(planner, "refreshPendingStatus").mockResolvedValue(undefined);
+    let rejectEnqueue!: (reason: Error) => void;
+    const pending = new Promise<never>((_resolve, reject) => { rejectEnqueue = reject; });
+    const enqueue = vi.spyOn(offline, "enqueuePendingOperation").mockReturnValueOnce(pending)
+      .mockResolvedValue({ operation: null, statusChanged: false });
+    const wrapper = mount(AppShell, { global: { stubs: noteEditorStubs } });
+    const notes = () => wrapper.get<HTMLTextAreaElement>("textarea.notes-textarea");
+
+    await notes().setValue(draft);
+    expect(enqueue).not.toHaveBeenCalled();
+    if (action === "switch") planner.selectedTaskId = "other";
+    else await wrapper.get(action).trigger("click");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(enqueue).toHaveBeenCalledTimes(1);
+    if (action === "switch") expect(notes().element.value).toBe("Other note");
+    else expect(wrapper.find("textarea.notes-textarea").exists()).toBe(false);
+
+    if (reopenWhilePending) {
+      planner.selectedTaskId = "task";
+      await nextTick();
+      expect(notes().element.value).toBe(draft);
+    }
+    rejectEnqueue(new Error("Synthetic storage failure"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(planner.tasks.map(({ notes }) => notes)).toEqual(["Accepted", "Other note"]);
+    expect(wrapper.get("[role=alert]").text()).toContain("Could not save the task on this device");
+    if (action === "switch" && !reopenWhilePending) expect(notes().element.value).toBe("Other note");
+
+    planner.selectedTaskId = "task";
+    await nextTick();
+    expect(notes().element.value).toBe(draft);
+    expect(enqueue).toHaveBeenCalledTimes(1);
+    const save = wrapper.findAll("button").find((button) => button.text() === "Save");
+    await save!.trigger("click");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(enqueue).toHaveBeenCalledTimes(2);
+    expect(enqueue.mock.calls[1]?.[0]).toMatchObject({ entityId: "task", body: { notes: draft } });
+    expect(wrapper.find("[role=alert]").exists()).toBe(false);
+  });
+
+  it.each(["A", ""])("accepts a newer snapshot after restoring the accepted note %j", async (accepted) => {
+    const planner = usePlannerStore();
+    planner.tasks = [task({ notes: accepted })];
+    planner.selectedTaskId = "task";
+    useSettingsStore().loadState = "loaded";
+    vi.spyOn(offline, "hasDurableOutbox").mockReturnValue(true);
+    vi.spyOn(planner, "refreshPendingStatus").mockResolvedValue(undefined);
+    let rejectEnqueue!: (reason: Error) => void;
+    const pending = new Promise<never>((_resolve, reject) => { rejectEnqueue = reject; });
+    const enqueue = vi.spyOn(offline, "enqueuePendingOperation").mockReturnValueOnce(pending)
+      .mockResolvedValue({ operation: null, statusChanged: false });
+    const wrapper = mount(AppShell, { global: { stubs: noteEditorStubs } });
+    const notes = () => wrapper.get<HTMLTextAreaElement>("textarea.notes-textarea");
+
+    expect(notes().element.value).toBe(accepted);
+    await notes().setValue("B");
+    // Let the editor observe the optimistic note before storage rejects it.
+    await vi.advanceTimersByTimeAsync(501);
+    expect(enqueue).toHaveBeenCalledTimes(1);
+    expect(enqueue.mock.calls[0]?.[0]).toMatchObject({ entityId: "task", body: { notes: "B" } });
+    expect(planner.selectedTask?.notes).toBe("B");
+
+    rejectEnqueue(new Error("Synthetic storage failure"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(planner.selectedTask?.notes).toBe(accepted);
+    expect(notes().element.value).toBe("B");
+    expect(wrapper.get(".detail [role=alert]").text()).toContain("Could not save the task on this device");
+
+    await notes().setValue(accepted);
+    await vi.advanceTimersByTimeAsync(501);
+    expect(notes().element.value).toBe(accepted);
+    expect(wrapper.find(".detail [role=alert]").exists()).toBe(false);
+    expect(enqueue).toHaveBeenCalledTimes(1);
+
+    planner.apply({ tasks: [task({ notes: "C" })], subtasks: [], tags: [], links: [], attachments: [] });
+    await nextTick();
+    expect(planner.selectedTask?.notes).toBe("C");
+    expect(notes().element.value).toBe("C");
+    expect(enqueue).toHaveBeenCalledTimes(1);
+
+    await wrapper.get(".detail textarea[rows='2']").setValue("Updated title");
+    const save = wrapper.findAll(".detail button").find((button) => button.text() === "Save");
+    await save!.trigger("click");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(enqueue).toHaveBeenCalledTimes(2);
+    expect(enqueue.mock.calls[1]?.[0]).toMatchObject({ entityId: "task", body: { title: "Updated title", notes: "C" } });
   });
 
   it("only polls and handles reconnects while the shell is mounted, including after navigation", async () => {

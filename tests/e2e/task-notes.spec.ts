@@ -115,10 +115,15 @@ for (const createOffline of [false, true]) {
       await expect(page.getByRole("alert")).toContainText("Could not save the task on this device");
       await expect(editor).toHaveValue(newer);
       await expect.poll(cachedNote).toEqual([{ method: "PATCH", notes: latest }]);
-      await editor.fill(earlier);
-      await expect.poll(cachedNote).toEqual([{ method: "PATCH", notes: earlier }]);
+      await expect(page.getByRole("dialog", { name: "Saved offline" })).toBeHidden();
+      await page.locator(".detail").getByRole("button", { name: "Close", exact: true }).click();
+      await expect(editor).toBeHidden();
+      await page.getByText(title, { exact: true }).click();
+      await expect(editor).toHaveValue(newer);
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await expect.poll(cachedNote).toEqual([{ method: "PATCH", notes: newer }]);
       await expect(page.getByRole("alert")).toHaveCount(0);
-      persisted = earlier;
+      persisted = newer;
     }
 
     await page.reload();
