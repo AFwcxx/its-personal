@@ -296,6 +296,8 @@ describe("AppShell", () => {
     expect(planner.refreshCurrentDate).toHaveBeenCalledTimes(1);
     window.dispatchEvent(new Event("online"));
     expect(planner.refresh).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(planner.refreshIfChanged).toHaveBeenCalledTimes(13);
 
     secondShell.unmount();
     await vi.advanceTimersByTimeAsync(60_000);

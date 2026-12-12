@@ -1,6 +1,7 @@
 import type { Note, NoteContentStyle, NoteListItem, NotesSnapshot, Tag } from "@its-personal/shared";
 import { defineStore } from "pinia";
 import { cachedNotesSnapshot, loadNotesChangeVersion, loadNotesSnapshot, notesApi } from "../services/api.js";
+import { refreshOnChange } from "../services/changeCheck.js";
 import { generateLocalId, hasDurableOutbox, markPendingOperationFailed, pendingOperations, removePendingOperation, saveCompactedPendingOperation, sendPendingOperation, shouldShowOfflineDialog, type PendingOperation } from "../services/offline.js";
 import { usePlannerStore } from "./planner.js";
 import { useSessionStore } from "./session.js";
@@ -46,13 +47,8 @@ export const useNotesStore = defineStore("notes", {
         await usePlannerStore().refreshPendingStatus();
       }
     },
-    async refreshIfChanged() {
-      const version = await loadNotesChangeVersion();
-      if (this.changeVersion === null) {
-        this.changeVersion = version;
-        return;
-      }
-      if (version !== this.changeVersion) await this.refresh();
+    refreshIfChanged(canPoll: () => boolean = () => true) {
+      return refreshOnChange(this, loadNotesChangeVersion, canPoll);
     },
     async createNote(input: EditableNote) {
       const now = new Date().toISOString();

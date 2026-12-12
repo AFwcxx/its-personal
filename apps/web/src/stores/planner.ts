@@ -1,6 +1,7 @@
 import { addDays, normalizeRecurrence, overdueTasks, plannerTasksForDate, scheduledTasksForDate, sortPlannerItems, todayISO, visibleArchiveItems, type Attachment, type PlannerSnapshot, type Subtask, type Tag, type Task, type TaskLink, type Tracker, type TrackerMark } from "@its-personal/shared";
 import { defineStore } from "pinia";
 import { cachedSnapshot, deleteAttachment as deleteAttachmentRequest, loadPlannerChangeVersion, loadSnapshot, plannerApi, updateCachedTaskNotes } from "../services/api.js";
+import { refreshOnChange } from "../services/changeCheck.js";
 import { claimTaskOperation, enqueuePendingOperation, generateLocalId, hasDurableOutbox, hasPendingTaskCreate, markPendingOperationFailed, pendingOperations, removeFailedPendingOperations, removePendingOperation, saveCompactedPendingOperation, sendPendingOperation, shouldShowOfflineDialog, type PendingOperation, type PendingState } from "../services/offline.js";
 import { useSessionStore } from "./session.js";
 
@@ -12,6 +13,7 @@ const subtaskReorderDebounceMs = 250;
 const taskNotesSendDelayMs = 500;
 const taskNotesSendTimers = new WeakMap<object, Map<string, ReturnType<typeof setTimeout>>>();
 const taskSendLocks = new Map<string, Promise<unknown>>();
+const reconnectRefreshes = new WeakMap<object, Promise<void>>();
 const taskEnqueues = new WeakMap<object, Map<string, {
   tail: Promise<unknown>;
   notes?: { accepted: string | undefined; latestId: string };
@@ -526,13 +528,18 @@ export const usePlannerStore = defineStore("planner", {
       }
       this.pendingEntityStates = states;
     },
-    async refreshIfChanged() {
-      const version = await loadPlannerChangeVersion();
-      if (this.changeVersion === null) {
-        this.changeVersion = version;
-        return;
-      }
-      if (version !== this.changeVersion) await this.refresh();
+    refreshIfChanged(canPoll: () => boolean = () => true) {
+      return refreshOnChange(this, loadPlannerChangeVersion, () => !reconnectRefreshes.has(this) && canPoll());
+    },
+    refreshOnReconnect() {
+      const pending = reconnectRefreshes.get(this);
+      if (pending) return pending;
+      const refresh = this.refresh().finally(() => reconnectRefreshes.delete(this));
+      reconnectRefreshes.set(this, refresh);
+      return refresh;
+    },
+    waitForReconnect() {
+      return reconnectRefreshes.get(this);
     },
     refreshCurrentDate(now = new Date()) {
       this.currentDate = todayISO(now, this.timezone ?? undefined);

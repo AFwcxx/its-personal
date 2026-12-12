@@ -15,13 +15,18 @@ import Sortable from "sortablejs";
 import { GripVertical, Pin, Trash2, X } from "lucide-vue-next";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type ComponentPublicInstance } from "vue";
 import AppShell from "../components/AppShell.vue";
+import { useChangePolling } from "../composables/useChangePolling.js";
 import { generateLocalId } from "../services/offline.js";
 import { textToItems, useNotesStore, type EditableNote } from "../stores/notes.js";
+import { usePlannerStore } from "../stores/planner.js";
+import { useSessionStore } from "../stores/session.js";
 
 const noteTagFilterStorageKey = "its-personal-notes-tag-filter";
 const noteScrollViewport = "(max-width: 1024px) and (orientation: portrait)";
 const noteScrollFadeDistance = 32;
 const notes = useNotesStore();
+const planner = usePlannerStore();
+const session = useSessionStore();
 const search = ref("");
 const selectedFilterTagIds = ref(readPersistedTagFilter());
 const dialogVisible = ref(false);
@@ -42,7 +47,6 @@ const itemListEl = ref<HTMLElement | null>(null);
 let pinnedSortable: Sortable | null = null;
 let unpinnedSortable: Sortable | null = null;
 let itemSortable: Sortable | null = null;
-let refreshTimer: ReturnType<typeof setInterval> | null = null;
 let layoutFrame: number | null = null;
 
 const styleOptions: Array<{ label: string; value: NoteContentStyle }> = [
@@ -88,16 +92,22 @@ const editingNote = computed(() => notes.notes.find((note) => note.id === editin
 const canSave = computed(() => title.value.trim().length > 0 || content.value.trim().length > 0 || items.value.some((item) => item.text.trim().length > 0));
 const canReorderNotes = computed(() => search.value.trim().length === 0 && activeFilterTagIds.value.length === 0);
 
-onMounted(() => {
-  void notes.refresh().finally(async () => {
+useChangePolling({
+  isUnlocked: () => session.isUnlocked,
+  initialRefresh: () => notes.refresh().finally(async () => {
     await nextTick();
     mountSortable();
     scheduleMasonryLayout();
-  });
+  }),
+  async check(canPoll) {
+    // Reconnect first flushes the shared outbox through the shell.
+    await planner.waitForReconnect();
+    if (canPoll()) await notes.refreshIfChanged(() => canPoll() && !planner.waitForReconnect());
+  }
+});
+
+onMounted(() => {
   window.addEventListener("resize", scheduleMasonryLayout);
-  refreshTimer = setInterval(() => {
-    void notes.refreshIfChanged().catch(() => undefined);
-  }, 5_000);
 });
 
 onBeforeUnmount(() => {
@@ -108,7 +118,6 @@ onBeforeUnmount(() => {
   itemSortable?.destroy();
   window.removeEventListener("resize", scheduleMasonryLayout);
   if (layoutFrame !== null) cancelAnimationFrame(layoutFrame);
-  if (refreshTimer) clearInterval(refreshTimer);
 });
 
 watch(

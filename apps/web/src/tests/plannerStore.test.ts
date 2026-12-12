@@ -201,6 +201,7 @@ describe("planner store live refresh", () => {
   });
 
   it("refreshes snapshots only when the server change version moves", async () => {
+    Object.assign(useSessionStore(), { token: "live-session", lastActivityAt: Date.now() });
     const planner = usePlannerStore();
     planner.changeVersion = 1;
     vi.mocked(loadPlannerChangeVersion).mockResolvedValueOnce(1).mockResolvedValueOnce(2);

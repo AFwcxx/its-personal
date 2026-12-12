@@ -5,6 +5,7 @@ import { registerSW } from "virtual:pwa-register";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { RouterLink, useRouter } from "vue-router";
 import { appTitle } from "../config.js";
+import { useChangePolling } from "../composables/useChangePolling.js";
 import { usePlannerStore } from "../stores/planner.js";
 import { useSessionStore } from "../stores/session.js";
 import SubtaskCreateDialog from "./SubtaskCreateDialog.vue";
@@ -32,24 +33,21 @@ const syncRecoveryDialogVisible = ref(false);
 const discardFailedSyncDialogVisible = ref(false);
 const updateServiceWorker = registerSW({ immediate: true });
 let pendingSyncTimer: number | undefined;
-let changeCheckTimer: number | undefined;
 let dateUpdateTimer: number | undefined;
 
-function refreshOnReconnect() {
-  void planner.refresh();
-}
+useChangePolling({
+  isUnlocked: () => session.isUnlocked,
+  check: (canPoll) => planner.refreshIfChanged(canPoll),
+  reconnect: () => planner.refreshOnReconnect()
+});
 
 onMounted(() => {
   void settings.load();
   session.startActivityTracking();
   void planner.refreshPendingStatus();
-  window.addEventListener("online", refreshOnReconnect);
   pendingSyncTimer = window.setInterval(() => {
     if (hasRetryableSyncWork.value && session.isUnlocked) void planner.refresh();
   }, 60_000);
-  changeCheckTimer = window.setInterval(() => {
-    if (session.isUnlocked) void planner.refreshIfChanged().catch(() => undefined);
-  }, 5_000);
   dateUpdateTimer = window.setInterval(() => {
     planner.refreshCurrentDate();
   }, 60_000);
@@ -57,9 +55,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.clearInterval(pendingSyncTimer);
-  window.clearInterval(changeCheckTimer);
   window.clearInterval(dateUpdateTimer);
-  window.removeEventListener("online", refreshOnReconnect);
 });
 
 watch(() => session.isUnlocked, (isUnlocked) => {

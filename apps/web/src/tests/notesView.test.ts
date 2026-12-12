@@ -4,6 +4,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Note, Tag } from "@its-personal/shared";
 import NotesView from "../views/NotesView.vue";
 import { useNotesStore } from "../stores/notes.js";
+import { usePlannerStore } from "../stores/planner.js";
+import { useSessionStore } from "../stores/session.js";
 
 const sortable = vi.hoisted(() => ({
   instances: [] as Array<{ element: HTMLElement; options: { onEnd?: (event: { oldIndex?: number; newIndex?: number }) => void }; destroy: ReturnType<typeof vi.fn> }>
@@ -97,6 +99,41 @@ describe("NotesView", () => {
       return 1;
     });
     vi.stubGlobal("cancelAnimationFrame", vi.fn());
+  });
+
+  it("catches up once after reconnect, after the shell's shared outbox refresh", async () => {
+    vi.useFakeTimers();
+    const online = vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+    const planner = usePlannerStore();
+    const notes = useNotesStore();
+    Object.assign(useSessionStore(), { token: "active", lastActivityAt: Date.now() });
+    let finishReconnect!: () => void;
+    const refresh = vi.spyOn(planner, "refresh").mockReturnValue(new Promise<void>((resolve) => { finishReconnect = resolve; }));
+    const wrapper = mountNotesView();
+    const reconnect = () => { void planner.refreshOnReconnect(); };
+    window.addEventListener("online", reconnect);
+    try {
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(notes.refresh).toHaveBeenCalledTimes(1);
+      expect(notes.refreshIfChanged).not.toHaveBeenCalled();
+
+      online.mockReturnValue(true);
+      window.dispatchEvent(new Event("online"));
+      window.dispatchEvent(new Event("online"));
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(refresh).toHaveBeenCalledTimes(1);
+      expect(notes.refreshIfChanged).not.toHaveBeenCalled();
+      finishReconnect();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(notes.refreshIfChanged).toHaveBeenCalledTimes(1);
+    } finally {
+      wrapper.unmount();
+      window.removeEventListener("online", reconnect);
+      finishReconnect();
+      online.mockRestore();
+      refresh.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it("filters visible notes by search text and any selected managed tag", async () => {

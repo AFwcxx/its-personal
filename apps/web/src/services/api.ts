@@ -27,8 +27,10 @@ export async function loadSnapshot(shouldCache = () => true): Promise<PlannerSna
 
 export async function loadPlannerChangeVersion(): Promise<number> {
   const session = useSessionStore();
-  const response = await fetch("/api/planner/changes", { headers: session.authHeaders() });
-  if (response.status === 401) session.lockLocal();
+  const headers = session.authHeaders();
+  const token = session.token;
+  const response = await fetch("/api/planner/changes", { headers });
+  if (response.status === 401 && session.token === token) session.lockLocal();
   if (!response.ok) throw new Error(await response.text());
   const body = await response.json() as { version: number };
   return body.version;
@@ -64,8 +66,10 @@ export async function loadNotesSnapshot(): Promise<NotesSnapshot> {
 
 export async function loadNotesChangeVersion(): Promise<number> {
   const session = useSessionStore();
-  const response = await fetch("/api/notes/changes", { headers: session.authHeaders() });
-  if (response.status === 401) session.lockLocal();
+  const headers = session.authHeaders();
+  const token = session.token;
+  const response = await fetch("/api/notes/changes", { headers });
+  if (response.status === 401 && session.token === token) session.lockLocal();
   if (!response.ok) throw new Error(await response.text());
   const body = await response.json() as { version: number };
   return body.version;
